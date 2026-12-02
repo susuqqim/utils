@@ -47,11 +47,31 @@ func TestNormalizeToolPatterns(t *testing.T) {
 		}
 	})
 
-	t.Run("nested anyOf items pattern normalized", func(t *testing.T) {
+	// 根级 anyOf 会被 normalizeObjectRoot 展平（rule D）：分支里的 properties 合并到
+	// 根 properties，anyOf 关键字删除。pattern 断言路径随之落到展平后的位置。
+	t.Run("root anyOf flattened and pattern normalized", func(t *testing.T) {
 		bs := string(byte(92))
 		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"anyOf":[{"properties":{"code":{"pattern":"x` + bs + bs + `_y"}}},{"type":"string"}]}}}]}` //nolint:lll
 		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
-		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "anyOf", 0, "properties", "code", "pattern"); got != "x_y" {
+		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "code", "pattern"); got != "x_y" {
+			t.Fatalf("root anyOf flattened pattern = %q, want %q", got, "x_y")
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("out not json: %v", err)
+		}
+		ps := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+		if _, has := ps["anyOf"]; has {
+			t.Fatalf("根级 anyOf 应被展平删除: %v", ps)
+		}
+	})
+
+	// 非根级（嵌套在属性 schema 内）的 anyOf 不展平，但 pattern 仍须清洗。
+	t.Run("nested anyOf items pattern normalized", func(t *testing.T) {
+		bs := string(byte(92))
+		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"obj":{"anyOf":[{"properties":{"code":{"pattern":"x` + bs + bs + `_y"}}},{"type":"string"}]}}}}}]}` //nolint:lll
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "obj", "anyOf", 0, "properties", "code", "pattern"); got != "x_y" {
 			t.Fatalf("nested pattern = %q, want %q", got, "x_y")
 		}
 	})

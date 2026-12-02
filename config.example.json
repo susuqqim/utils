@@ -70,6 +70,7 @@
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,
+    "gzip_chat_body": true,
     "tool_call_meta_repeat": true
   },
   "ui": {
@@ -131,5 +132,8 @@
     "max_mb": 50
   },
   "enterprise_gate": false,
-  "hidden_models": []
+  "hidden_models": [],
+  "diagnostics": {
+    "outbound_dump_dir": ""
+  }
 }

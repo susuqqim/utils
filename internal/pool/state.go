@@ -81,13 +81,18 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 	return true
 }
 
-// ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
-// refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
+// ClearSessionDead 清连续 12153 计数——账号被证明**可续期**的时刻调用：
+// refresh 成功（scheduler.RunKeepaliveNow，当前唯一调用方）。
+// 同时清 renewDead：refresh 成功意味着 RT 真的换了新凭证，「不可续期」标记必须撤销。
+//
+// 注意别把它当成"任意成功"的通用清理：chat 成功走 NoteSuccess（内含清 12153 计数），
+// 那条路径**刻意不清** renewDead（RT 已死而 AT 仍有效时 chat 每次都会成功）。
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.sessionDeadFails = 0
+		e.renewDead = false
 	}
 }
 
@@ -95,17 +100,25 @@ func (p *Pool) ClearSessionDead(uid string) {
 // 账号回到池子（若无其他冷却/熔断则立即可选，健康检查自然接管）。
 // **不改** Disabled 在选号/状态端点的既有语义：disabled 号依然不参与选号，
 // 直到被本方法复活。不存在的 uid 为空操作。
+// 顺带清 renewDead：人工复活/重新导入意味着凭证已被处理过（可能已换新），
+// 无论原本是否 disabled 都清——否则"只标不可续期、没禁用"的号点了复活也擦不掉标记。
 func (p *Pool) ReviveDisabled(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.disabled {
-		e.disabled = false
-		e.paused = false // 与 Revive 统一：解冻是全清，避免"已解冻却永不被选"的幽灵号
-		e.restrictedUntil = time.Time{}
-		e.reason = ""
-		e.sessionDeadFails = 0
-		p.dirty.Store(true)
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
 	}
+	e.renewDead = false
+	if !e.disabled {
+		return
+	}
+	e.disabled = false
+	e.paused = false // 与 Revive 统一：解冻是全清，避免"已解冻却永不被选"的幽灵号
+	e.restrictedUntil = time.Time{}
+	e.reason = ""
+	e.sessionDeadFails = 0
+	p.dirty.Store(true)
 }
 
 // Revive 运维口径的"无条件恢复"：清禁用、冷却（含软退避计数）与熔断运行态。
@@ -128,6 +141,8 @@ func (p *Pool) Revive(uid string) bool {
 	e.softStreak = 0
 	e.modelCooldowns = nil
 	e.sessionDeadFails = 0
+	// 人工复活同时清「不可续期」标记（凭证可能已换新；人工判断该号可用即视为已处理）。
+	e.renewDead = false
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
@@ -565,6 +580,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 // 二进制模型：清 fails + retryCount + breakerUntil；不碰 until/coolKind（那些是即时冷却，各自到期）。
 // 额外清 softStreak：成功是账号已恢复的最强证据，连续软限流计数就此归零、退避回到基数。
 // 同样清 sessionDeadFails：成功证明 session 未死（与 ClearSessionDead 语义一致）。
+// **不清 renewDead**：见下方不变量说明（RT 死了但 AT 还能用时，chat 每次都会走这里）。
 // **不碰 modelCooldowns**：6004 模型级 limit 每模型独立计时，其他模型成功不得抹掉
 // 本模型的冷却截止（这正是"每模型独立"的语义）。模型级冷却只由到期/复活/账号级
 // 冷却（Cooldown/reviveCoolingLocked）清除。
@@ -579,6 +595,11 @@ func (p *Pool) NoteSuccess(uid string) {
 		e.breakerUntil = time.Time{}
 		e.softStreak = 0
 		e.sessionDeadFails = 0
+		// 【不变量】这里绝不能清 e.renewDead。
+		// RT 已死（不可续期）但 AT 仍在有效期内时，每个 chat 请求都会 200 并走到这里；
+		// 一旦在此清零，面板就永远看不到「不可续期」标记，运维也就永远不知道该号
+		// 需要重新授权（直到 AT 过期、号彻底变哑）。renewDead 只由凭证真的换新
+		// （ClearSessionDead / Revive / ReviveDisabled / Add）撤销。
 		// 成功即证明账号可用：清掉**软冷却**（429）。
 		//
 		// 2026-10-20 实测缺陷：此前只清 fails/熔断/softStreak，**不清 until** ⇒ 账号一次 429
@@ -879,6 +900,41 @@ func (p *Pool) List() []Status {
 	return out
 }
 
+// MarkRenewDead 标记账号不可续期：refresh token 已死（/ 被吊销），AT 可能仍有效。
+// 只置运行态标记（entry.renewDead，不持久化），**不改** disabled / paused / 冷却 /
+// 熔断 / 选号权重——AT 未过期前该号仍能正常出流量，停不停由运维判断；
+// 标记只用于面板提示"需重新授权"，由 ClearSessionDead / Revive / ReviveDisabled / Add 清零。
+// uid 不存在为空操作。
+func (p *Pool) MarkRenewDead(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.renewDead = true
+	}
+}
+
+// SessionDeadFails 返回账号连续 12153（session 死亡）计数，不存在返回 0。
+// 供 scheduler/server 在不取整份 Status 快照时 O(1) 查询误判进度（阈值见 SessionDeadThreshold）。
+func (p *Pool) SessionDeadFails(uid string) int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e, ok := p.byUID[uid]; ok {
+		return e.sessionDeadFails
+	}
+	return 0
+}
+
+// accessExpiresOf 把账号 AT 到期时间（Unix 秒）转为 time.Time；未知/未提供返回零值。
+// 走 auth.ExpiresAtValue() 加锁读：上游 RefreshToken 在 auth 自己的锁内改写 ExpiresAt，
+// 直读字段会与之并发冲突（pool 的 p.mu 保护不到 auth 内部字段）。
+func accessExpiresOf(a *auth.Auth) time.Time {
+	exp := a.ExpiresAtValue()
+	if exp <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(exp, 0)
+}
+
 // NoteCheckin 记录账号最近一次签到结果（运行态，不持久化）。
 // 仅供面板展示"今日是否签到"，不参与任何调度决策。
 func (p *Pool) NoteCheckin(uid, status string) {
@@ -938,6 +994,10 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		LastCheckinAt:     e.lastCheckinAt,
 		LastCheckinStatus: e.lastCheckinStatus,
 		EnterpriseID:      e.a.EnterpriseID,
+		// 不可续期运行态 + AT 到期时刻 + 连续 12153 计数（全部运行态，不持久化）。
+		RenewDead:        e.renewDead,
+		AccessExpires:    accessExpiresOf(e.a),
+		SessionDeadFails: e.sessionDeadFails,
 	}
 	if !e.earliestExpire.IsZero() {
 		days := time.Until(e.earliestExpire).Hours() / 24.0

@@ -75,7 +75,13 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 			if role == "tool" {
 				id, _ := mm["tool_call_id"].(string)
 				if !want[id] {
-					break
+					// 孤儿结果（id 不属于本批）：不能 break —— break 会让本批**后续**结果
+					// 失去重排机会，它们仍被中间物打断，上游照旧判 11148。当插入物暂存后移，
+					// 由 cleanupOrphanToolCalls 统一删除（那里按 id 集合判定孤儿）。
+					between = append(between, messages[i])
+					sawNonTool = true
+					i++
+					continue
 				}
 				results = append(results, messages[i])
 				if sawNonTool {
@@ -116,6 +122,7 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 //   - 一批 assistant.tool_calls 按 keepCalls 对称裁剪：只留有结果配对的调用（部分保留
 //     不会留下无结果的 tool_call），过滤后为空才删掉整个 tool_calls 键；
 //   - role:tool 只在对应 tool_call 被保留时才保留，否则删除整条消息；
+//   - 同一 tool_call_id 的结果重复出现时只保留第一条（重复结果上游同样拒）。
 //   - 无任何工具流量 → 原 slice 原样返回，changed=false（零分配零改动）。
 //
 // 这是「让请求通过」的安全网：只要存在合法配对就整段保留这些字段，绝不吞掉正确配对。
@@ -217,7 +224,10 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		msg["tool_calls"] = keptCalls
 	}
 	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除。
+	// 同一 tool_call_id 的结果重复出现（客户端重放/合并历史时会产出）时只留第一条：
+	// 上游对重复结果同样判 11148（tool results do not match），多出来的整条丢。
 	kept := make([]any, 0, len(messages))
+	seenResult := map[string]bool{}
 	for _, m := range messages {
 		msg, ok := m.(map[string]any)
 		if !ok {
@@ -230,6 +240,11 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 				changed = true
 				continue
 			}
+			if seenResult[id] {
+				changed = true
+				continue
+			}
+			seenResult[id] = true
 		}
 		kept = append(kept, m)
 	}
@@ -291,6 +306,7 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 						if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 {
 							prev["tool_calls"] = append(prevCalls, tcs...)
 							mergeReasoningContent(prev, msg)
+							mergeExtraFieldsField(prev, msg)
 							changed = true
 							continue // 本条已并入上一条，不再单独出站
 						}
@@ -313,6 +329,7 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 							if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 && emptyContent(prev["content"]) {
 								prev["content"] = txt
 								mergeReasoningContent(prev, msg)
+								mergeExtraFieldsField(prev, msg)
 								changed = true
 								continue // 正文已折进上一条
 							}
@@ -341,6 +358,21 @@ func mergeReasoningContent(dst, src map[string]any) {
 		return
 	}
 	dst["reasoning_content"] = rc
+}
+
+// mergeExtraFieldsField 把 src 的 extra_fields（思考签名材料）并入 dst。
+// 合并背靠背 assistant 消息时丢弃后一条的 extra_fields 会让签名丢失，重试/下一轮
+// 再被上游判 BAD_SIGNATURE。后一条带非空 extra_fields 才动手（官方同口径一层合并），
+// 两方皆无则不动，绝不引入多余空键。
+func mergeExtraFieldsField(dst, src map[string]any) {
+	curEF, ok := src["extra_fields"].(map[string]any)
+	if !ok || len(curEF) == 0 {
+		return
+	}
+	prevEF, _ := dst["extra_fields"].(map[string]any)
+	if merged := MergeExtraFields(prevEF, curEF); len(merged) > 0 {
+		dst["extra_fields"] = merged
+	}
 }
 
 // emptyContent content 是否为空（缺失 / nil / 空串 / 空数组）。

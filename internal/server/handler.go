@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -628,6 +629,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("请求体超过 %d MB 上限：请压缩内容或调大 server.max_body_mb 配置后重试", limit>>20))
 		return
 	}
+	// 【入站 JSON 前置校验，2026-11-28】非 JSON 体在本地 400，绝不送上游。
+	//
+	// 为什么：上游对畸形体的回执是 11101（Unmarshal chat params failed），网关这边要么
+	// 白跑一次轮转（烧号、留指纹），要么把上游的英文回执原样透给客户端。而"不是 JSON"
+	// 是**客户端自己的错**，判定成本只有一次 json.Valid 扫描，本地拒收最省。
+	// 顺带剥离 UTF-8 BOM：Windows 记事本/部分 SDK 会把 BOM 写进请求体，上游 json 解析器
+	// 与 encoding/json 都会因此报 invalid character 'ï'，剥掉才能正常处理。
+	// 只校验"是不是 JSON"，形状（model/messages）交给下面的字段校验，错误码区分更精确。
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	if !json.Valid(trimmed) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
+		return
+	}
+	// 带 BOM 的合法 JSON：后续 Unmarshal 与出站都要用剥掉 BOM 的字节。
+	if bytes.HasPrefix(body, []byte("\xef\xbb\xbf")) {
+		body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+	}
 	// 调试开关：设置 WB2A_DUMP_REQ 即把上游侧收到的原始请求体落盘，供离线二分定位指纹命中行。
 	// 仅在排查上游指纹拦截时开启；不设置时零开销、不落盘。
 	// 只落"大请求"（超过上限一半）：小探针（{"input":"hi"} 之类）会覆盖掉真正要看的对话请求。
@@ -655,8 +674,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 校验只覆盖 OpenAI 规范**明确要求**的字段，不做更严的语义检查，
 	// 以免误伤上游实际能容忍的灵活形态。
 	if err := json.Unmarshal(body, &peek); err != nil {
+		// 走到这里说明 json.Valid 已通过（语法合法），失败只可能是**类型不匹配**
+		// （model 给成数字、stream 给成字符串…），保留 invalid_json 这个更具体的码。
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_json",
-			"请求体不是合法 JSON: "+err.Error())
+			"请求体 JSON 结构不匹配: "+err.Error())
 		return
 	}
 	if strings.TrimSpace(peek.Model) == "" {
@@ -883,6 +904,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
 
+	// BAD_SIGNATURE 自愈：某次出站回填了 extra_fields（思考签名材料）却被上游以
+	// 400 BAD_SIGNATURE 拒绝 → 说明缓存里的签名已失效。置 true 后本次请求后续所有
+	// 尝试都剥离缓存签名（同号重试一次），代价是丢一轮思考上下文，换来请求可完成。
+	skipExtraFields := false
+	// 11153 replyAfterTools 自愈：首次被 "must end with a user message" 拒绝后，
+	// 本请求剩余尝试都强制桥接；learnedAfterTools 保证只在重试成功后学习一次。
+	forceReplyAfterTools := false
+	learnedAfterTools := false
+	// 动态 11128 降级阶梯（P1-3）：请求级状态，跨轮转尝试保持。
+	forceSysFallback := upstream.FallbackNone
+	triedCommaPaused := false
+	triedSystemAsUser := false
+	learnedSysFallback := false
+
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：Phase 3 主刷分块与临期加权调度（已建立会话也服从主刷分块与临期加权）。
 		// 若启用了分块调度（ChunkQuotaCredits > 0），由 Pool 主导分块与切号；
@@ -934,21 +969,35 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
-				lastErr = err
+			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
+				lastErr = rerr
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+				if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead {
+					// RT 已死但 AT 仍在有效期内（仅仅是"临近过期"触发了预刷新）：
+					// 本次请求完全能发出去，只是无法续期。标记不可续期并**继续用现有 AT**，
+					// 不换号、不禁用 —— 禁掉一个还能出流量的号是纯损失。
+					// 例外：聊天侧已实证 401（SessionDeadFails > 0）说明 AT 实际不可用，
+					// 不能再拿"未过期"当免死金牌，走禁用换号。
+					if upstream.SessionDeadButUsable(acct) && h.cfg.Pool.SessionDeadFails(acct.UID) == 0 {
+						h.cfg.Pool.MarkRenewDead(acct.UID)
+						log.Printf("INFO: [server] chat uid=%s: refresh token 已失效但 access token 仍有效，用现有 token 继续",
+							logfmt.UID8(acct.UID))
+					} else {
+						h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+						fail(acct.UID)
+						continue
+					}
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
+					fail(acct.UID)
+					continue
 				}
-				fail(acct.UID)
-				continue
-			}
-			acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-			if err := acct.SaveAtomic(); err != nil {
-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("ERR: [server] chat refresh uid=%s: save auth failed: %v", logfmt.UID8(acct.UID), err)
+			} else {
+				acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+				if err := acct.SaveAtomic(); err != nil {
+					// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
+					log.Printf("ERR: [server] chat refresh uid=%s: save auth failed: %v", logfmt.UID8(acct.UID), err)
+				}
 			}
 		}
 
@@ -959,6 +1008,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			clientIP = upstream.ExtractClientIP(r)
 		}
 		attemptStarted := time.Now()
+		// extra_fields（思考签名材料）回填：会话键非空才启用；skipExtraFields 由
+		// 上面的 400 自愈分支置位。extraInjected 在本轮出站后被回填，供 400 判定。
+		extraInjected := 0
+		chatMeta.ExtraConvKey = stickyKey
+		chatMeta.SkipExtraFields = skipExtraFields
+		chatMeta.ExtraInjected = &extraInjected
+		replyAfterToolsApplied := false
+		chatMeta.ForceReplyAfterTools = forceReplyAfterTools
+		chatMeta.ReplyAfterToolsApplied = &replyAfterToolsApplied
+		// 动态 11128 降级控制/诊断（每轮重置，避免读到上一轮陈旧值）。
+		sysKeyHash := ""
+		sysFallbackApplied := upstream.FallbackNone
+		commaTouchedSystem := false
+		chatMeta.ForceSystemFallback = forceSysFallback
+		chatMeta.SystemKeyHashOut = &sysKeyHash
+		chatMeta.SystemFallbackApplied = &sysFallbackApplied
+		chatMeta.CommaTouchedSystem = &commaTouchedSystem
+		// 「降级是否值得一试」的判定必须在出站钩子内取（sanitize/hideDSH 之后、
+		// 改写之前）：原始入站体上的探测会被 sanitize 抹掉锚点而误报 true。
+		canCommaPause := false
+		canReplyAfterTools := false
+		chatMeta.CanCommaPauseOut = &canCommaPause
+		chatMeta.CanReplyAfterToolsOut = &canReplyAfterTools
 		rc, status, respBody, challenge, terr := h.cfg.Upstream.ChatStreamContextEx(r.Context(), acct, body, clientIP, chatMeta)
 		// 只有**真的打到上游**才记录"实际出站"：池空/全冷却时请求根本没发出去，
 		// 记上模型名会把"这个模型到底发出去没有"的排查带偏（审计 B1）。
@@ -1005,6 +1077,74 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if status >= 400 {
+			// 思考签名失效自愈（P0-3）：本次确实回填了 extra_fields（思考签名材料）却被
+			// 上游以 400 BAD_SIGNATURE 拒绝 → 缓存签名已失效。立即剥离缓存签名、同号重试
+			// 一次：不记失败、不罚号、不解绑粘性（签名是会话侧状态，不是账号的锅）。
+			// 只重试一次：skipExtraFields 置位后后续轮次不会再命中本分支。
+			if status == http.StatusBadRequest && extraInjected > 0 && !skipExtraFields &&
+				upstream.IsBadSignatureError(string(respBody)) {
+				skipExtraFields = true
+				delete(tried, acct.UID)
+				releaseHeld()
+				// 主动失效该会话+账号+模型的陈旧签名：只靠本次 skipExtraFields 剥离的话，
+				// 失效签名仍留在 LRU，若重试响应不带新 extra_fields，下一轮请求会再次注入
+				// 同一失效签名、再白付一次 400 往返。
+				evicted := 0
+				if h.cfg.Upstream != nil {
+					evicted = h.cfg.Upstream.EvictExtraFields(acct, bareModel, stickyKey)
+				}
+				// 留 lastErr 仅用于「重试轮拿不到号 / MaxRotate=1」时的末端文案，
+				// 避免把签名失效误报成"all accounts unavailable"。
+				lastErr = &upstream.Error{Kind: upstream.ErrClient, Status: status, Msg: string(respBody)}
+				log.Printf("WARN: [server] uid=%s model=%s: upstream rejected cached extra_fields signature (BAD_SIGNATURE), retrying once without cached extra_fields (injected=%d evicted=%d)",
+					logfmt.UID8(acct.UID), bareModel, extraInjected, evicted)
+				// 签名自愈重试不占用 MaxRotate 轮转配额：否则 MaxRotate=1 时 continue
+				// 触发 i++ 直接结束循环，根本发不出第二次无签名请求。防死循环不变量：
+				// 本分支受 !skipExtraFields 守卫且上面立即置 true，整次请求最多 i-- 一次。
+				i--
+				continue
+			}
+			// 动态 11128 降级阶梯（P1-3）：通道校验失败时先做最小改写（身份句补逗号），
+			// 再升级为 system->user 搬运。仅 400 + ErrChannelRefused 命中（内容拦截/结构性
+			// 错误已被分类排除），不罚账号、不解绑粘性；每级最多重试一次。
+			errKind := upstream.ClassifyResp(status, string(respBody), challenge)
+			if h.cfg.Upstream != nil && h.cfg.Upstream.SanitizeFingerprints.Load() &&
+				upstream.IsDynamic11128FallbackCandidate(status, errKind, string(respBody)) {
+				if !triedCommaPaused && sysFallbackApplied == upstream.FallbackNone && canCommaPause {
+					triedCommaPaused = true
+					forceSysFallback = upstream.FallbackCommaPaused
+					delete(tried, acct.UID)
+					releaseHeld()
+					lastErr = &upstream.Error{Kind: errKind, Status: status, Msg: string(respBody)}
+					log.Printf("WARN: [server] uid=%s model=%s: upstream 11128 channel refused, retrying with comma-paused fallback", logfmt.UID8(acct.UID), bareModel)
+					i--
+					continue
+				}
+				if !triedSystemAsUser && sysKeyHash != "" && sysFallbackApplied != upstream.FallbackSystemAsUser {
+					triedSystemAsUser = true
+					forceSysFallback = upstream.FallbackSystemAsUser
+					delete(tried, acct.UID)
+					releaseHeld()
+					lastErr = &upstream.Error{Kind: errKind, Status: status, Msg: string(respBody)}
+					log.Printf("WARN: [server] uid=%s model=%s: upstream 11128 channel refused, retrying with system-as-user fallback", logfmt.UID8(acct.UID), bareModel)
+					i--
+					continue
+				}
+			}
+			if status == http.StatusBadRequest && !forceReplyAfterTools && !replyAfterToolsApplied &&
+				upstream.IsAfterToolsRefusedError(string(respBody)) && canReplyAfterTools {
+				// 11153 "must end with a user message"：对话尾巴是 tool 结果后跟 user 消息。
+				// 上游要求 tool 与末尾 user 间有 assistant 承接；插入一条空 assistant 后同号重试。
+				// 不罚号、不记失败、不占轮转配额（MaxRotate=1 也能发出第二次请求）。
+				forceReplyAfterTools = true
+				delete(tried, acct.UID)
+				releaseHeld()
+				lastErr = &upstream.Error{Kind: upstream.ErrClient, Status: status, Msg: string(respBody)}
+				log.Printf("WARN: [server] uid=%s model=%s: upstream refused tool-tail (replyAfterTools), retrying once with assistant bridge",
+					logfmt.UID8(acct.UID), bareModel)
+				i--
+				continue
+			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, attemptStarted, false, false, 0)
 			st.status = status
 			kind := upstream.ClassifyResp(status, string(respBody), challenge)
@@ -1126,6 +1266,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+		// 只有"强制桥接后上游成功"才学习：偶发 11153 不写入集合，避免所有请求被无谓改写。
+		if forceReplyAfterTools && !learnedAfterTools && h.cfg.Upstream != nil {
+			learnedAfterTools = true
+			effectiveModel := modelOut
+			if effectiveModel == "" {
+				effectiveModel = bareModel
+			}
+			h.cfg.Upstream.MarkAfterToolsModel(acct, effectiveModel)
+		}
+		// 动态 11128 降级学习（P1-3）：本轮降级后上游放行 -> 记住该 system 指纹，
+		// 后续同指纹请求直接走降级档。失败重试不写缓存（learnedSysFallback 只学一次）。
+		if !learnedSysFallback && h.cfg.Upstream != nil && sysKeyHash != "" {
+			switch {
+			case sysFallbackApplied == upstream.FallbackSystemAsUser && triedSystemAsUser:
+				learnedSysFallback = true
+				h.cfg.Upstream.SystemFallbackStore().MarkSystemAsUser(acct.Realm(), sysKeyHash)
+			case sysFallbackApplied == upstream.FallbackCommaPaused && triedCommaPaused && commaTouchedSystem:
+				learnedSysFallback = true
+				h.cfg.Upstream.SystemFallbackStore().MarkComma(acct.Realm(), sysKeyHash)
+			}
+		}
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
@@ -1150,6 +1311,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				repair = upstream.NewMarkupRepair(declaredTools, false)
 				streamOpts = append(streamOpts, upstream.WithMarkupRepair(repair))
 			}
+			// extra_fields 旁路采集（P0-3）：从上游原始帧吸收思考签名材料，流正常结束后
+			// 写入会话 LRU 供下一轮回填。只观测、不改写透传给客户端的字节。
+			var extraTap *upstream.ExtraFieldsTap
+			if h.cfg.Upstream != nil && stickyKey != "" {
+				extraTap = h.cfg.Upstream.NewExtraFieldsTap(acct, bareModel, stickyKey)
+			}
+			if extraTap != nil {
+				streamOpts = append(streamOpts, upstream.WithChunkObserver(extraTap.FeedChunk))
+			}
 			serr := upstream.StreamContextOpt(r.Context(), w, stats, repeatMeta, streamOpts...)
 			if n := repair.Converted(); n > 0 {
 				// 修复命中：上游本来会把工具调用吐成正文标记，这里已还原成 tool_calls。
@@ -1161,6 +1331,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 参数畸形）。单独记一行，排障时能一眼区分「没识别到」与「识别到但拒绝」。
 				log.Printf("WARN: [server] stream acct=%s model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, m, len(declaredTools))
+			}
+			// 纯观测：正文里出现了缺 calls 包裹的裸 invoke（上游想调工具但只吐了内层头）。
+			// 修复层无法还原这类标记，字节按原文透出、一个都没改——这里只打点，便于
+			// 统计发生率。此前它既不进 seen 也不进 converted，完全不可见。
+			if o := repair.Orphan(); o > 0 {
+				log.Printf("WARN: [server] stream acct=%s model=%s: saw %d native invoke header(s) leaked as plain text without a complete calls block (not repaired; tool names known=%d)",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, o, len(declaredTools))
 			}
 			st.ttfb = stats.TTFB()
 			if toks, ok := stats.Tokens(); ok {
@@ -1219,6 +1396,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						logfmt.UID8(acct.UID))
 					break
 				}
+				// 正常收尾且无 error 帧 → 落盘本次回合的思考签名材料（供下一轮回填）。
+				if extraTap != nil {
+					extraTap.Commit()
+				}
 				h.noteUpstreamSuccess(acct.UID, stickyKey)
 			case clientCanceled:
 				// 499：不奖也不罚，但**必须清连续软限流计数**——否则 softStreak 只增不减，
@@ -1257,7 +1438,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		resp, err := upstream.AggregateContext(r.Context(), rc)
+		// extra_fields 旁路采集（P0-3，非流式）：聚合时吸收每个非 error 原始 chunk，
+		// 聚合成功后写入会话 LRU 供下一轮回填（不改聚合结果）。
+		var extraTap *upstream.ExtraFieldsTap
+		if h.cfg.Upstream != nil && stickyKey != "" {
+			extraTap = h.cfg.Upstream.NewExtraFieldsTap(acct, bareModel, stickyKey)
+		}
+		var resp map[string]any
+		var err error
+		if extraTap != nil {
+			resp, err = upstream.AggregateContextOpt(r.Context(), rc, upstream.WithChunkObserver(extraTap.FeedChunk))
+		} else {
+			resp, err = upstream.AggregateContext(r.Context(), rc)
+		}
 		rc.Close()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
@@ -1288,10 +1481,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if n := mrepair.Converted(); n > 0 {
 				log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 					bareModel, n, len(declaredTools))
+				// D1：修复后客户端拿到的是「剥离标记的正文 + 合成 tool_call id」。
+				// tap 以最终响应为准重算 content/锚点（extra 与 reasoning 保留），
+				// 否则按修复前锚点入库，下一轮回填永远命不中。
+				if extraTap != nil {
+					extraTap.SyncFromResponse(resp)
+				}
 			} else if m := mrepair.Seen(); m > 0 {
 				log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 					bareModel, m, len(declaredTools))
 			}
+			// 纯观测：同流式口径——裸 invoke（缺 calls 包裹）无法还原，只打点、不改字节。
+			if o := mrepair.Orphan(); o > 0 {
+				log.Printf("WARN: [server] non-stream model=%s: saw %d native invoke header(s) leaked as plain text without a complete calls block (not repaired; tool names known=%d)",
+					bareModel, o, len(declaredTools))
+			}
+		}
+		// 聚合 + 标记修复之后才落盘思考签名材料（以客户端最终可见的 content/锚点为准）。
+		if extraTap != nil {
+			extraTap.Commit()
 		}
 		// 到这里才算"本轮真的成功"：聚合已完成，客户端将拿到完整响应。成功记账与会话
 		// 绑定**必须晚于聚合**——否则聚合失败（回 502、客户端拿不到任何输出）时账号仍被
@@ -1791,10 +1999,22 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrAuthInvalid:
 		// 401 + WWW-Authenticate: invalid_token —— 网关点名凭证失效。
 		// 先刷新一次再判死：hub #795 的教训是"首次 401 就停用"会把可自愈的号误杀。
+		// 走 RefreshAfter401（带单飞 + 30s 负缓存）：同一账号被多路并发请求同时打到 401 时，
+		// 只真撞一次 /token/refresh，不会把 RT 轮换出一道竞态。
 		if a := h.cfg.Pool.AuthByUID(uid); a != nil {
-			if err := h.cfg.Upstream.RefreshToken(a); err == nil {
-				_ = a.SaveAtomic()
+			rerr := h.cfg.Upstream.RefreshAfter401(a)
+			if rerr == nil {
 				log.Printf("[pool] 401 invalid_token uid=%s → refresh 成功，账号留在池内", logfmt.UID8(uid))
+				return
+			}
+			var rue *upstream.Error
+			if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
+				// 聊天侧**实证** 401，且 RT 也换不出新 AT ⇒ 会话真的死了。
+				// 这里必须累计 SessionDeadFails（而不是只依赖保活看 AT 是否过期）：
+				// 只有计数 > 0 才能让后续保活/余额不再用"AT 未过期"谎报可用。
+				if h.cfg.Pool.NoteSessionDead(uid) {
+					log.Printf("WARN: [pool] 401 uid=%s: 连续 %d 次 session dead — 禁用", logfmt.UID8(uid), pool.SessionDeadThreshold())
+				}
 				return
 			}
 		}

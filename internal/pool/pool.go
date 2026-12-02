@@ -460,6 +460,7 @@ func (p *Pool) now() time.Time {
 }
 
 // Add 加入账号；已存在则保留原状态、更新凭证（upsert 单账号，不影响其他账号）。
+// 更新既有账号时清「不可续期」运行态标记（新凭证 = 重新登录/导入新 RT）。
 func (p *Pool) Add(a *auth.Auth) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -508,9 +509,12 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 
 // upsertLocked 更新或插入单个账号；已存在则只换凭证、保留 credits/cooling 状态。
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
+// 更新既有账号时清 renewDead：新凭证 = 重新登录/重新导入（新 RT），「不可续期」已不成立；
+// 若 RT 仍是死的，下一轮 refresh 探测会重新标记（标记本就是运行态、可重探测）。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
-		e.a = a // 保留 credits/cooling 状态
+		e.a = a             // 保留 credits/cooling 状态
+		e.renewDead = false // 见上：新凭证意味着可续期，旧标记作废
 		return
 	}
 	p.byUID[a.UID] = &entry{a: a}

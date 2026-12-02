@@ -78,19 +78,19 @@ func TestAttributionIncludesIDEVersion(t *testing.T) {
 			t.Errorf("%s = %q want %q", tc.header, got, tc.want)
 		}
 	}
-	// X-IDE-Version 缺省（client_version 空）= 内置默认 5.5.4，且四头齐全。
+	// X-IDE-Version 缺省（client_version 空）= 内置默认 5.11.3，且四头齐全。
 	c2 := &Client{ClientName: "WorkBuddy"}
 	h2 := chatHeadersReq(t, c2, a, "")
-	if got := h2.Get("X-IDE-Version"); got != "5.5.4" {
-		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.5.4")
+	if got := h2.Get("X-IDE-Version"); got != "5.11.3" {
+		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.11.3")
 	}
 	// ClientName 空（且未配 identity）时走**默认自洽 WB 形态**：X-IDE-Version 跟随
 	// 默认客户端版本段，不再像旧行为那样只发 X-Product=SaaS（UA 与头组不一致正是
 	// 2026-10-21 上游 11128 渠道校验的可疑触发点）。
 	c3 := &Client{}
 	h3 := chatHeadersReq(t, c3, a, "")
-	if got := h3.Get("X-IDE-Version"); got != "5.5.4" {
-		t.Errorf("X-IDE-Version = %q want %q (coherent default)", got, "5.5.4")
+	if got := h3.Get("X-IDE-Version"); got != "5.11.3" {
+		t.Errorf("X-IDE-Version = %q want %q (coherent default)", got, "5.11.3")
 	}
 }
 

@@ -99,6 +99,7 @@ type MarkupRepair struct {
 	seen         int    // 识别到的标记块数（含被拒绝的）
 	rejected     int    // 识别到但未转换的块数（观测/排障用）
 	converted    int    // 已还原的调用数（观测用）
+	orphan       int    // 缺 calls 包裹、按正文透出的裸 invoke 头数（纯观测，不改写）
 }
 
 // NewMarkupRepair 按客户端声明的工具名构造修复器。
@@ -145,6 +146,22 @@ func (r *MarkupRepair) Rejected() int {
 	return r.rejected
 }
 
+// Orphan 返回本次流里「缺 calls 包裹、以纯文本泄漏到正文」的 invoke 头数量。
+//
+// 纯观测计数：这类标记（裸 invoke，或未闭合的包裹块）修复层无法还原成 tool_calls，
+// 只能按正文原样透出（字节不动）。单独暴露是为了让运维看见「上游吐了裸 invoke、
+// 我们一个字节都没改」——此前这种泄漏在 seen/converted 里都是 0，完全不可见。
+//
+// 计数口径：只统计「已确认按正文透出」的字节（Feed 的非块态分支 + Flush 的尾部
+// 缓冲），每个字节最多计一次 → 绝不双计。代价是：一个 invoke 头若被增量边界切成
+// 两片、两片分别透出，则不会被认出——观测量是下限，不会虚高。
+func (r *MarkupRepair) Orphan() int {
+	if r == nil {
+		return 0
+	}
+	return r.orphan
+}
+
 // Feed 吃进一段正文增量，返回「应当作为正文透出的部分」与「还原出来的工具调用」。
 // 调用方必须把返回的正文按原顺序写出，并把返回的调用按出现顺序转成 tool_call。
 //
@@ -189,15 +206,21 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 		if !r.inBlock {
 			i := markupStartCandidate(s)
 			if i < 0 {
+				// 纯观测：整段确认为正文，其中若有缺 calls 包裹的裸 invoke 头，记为孤儿。
+				// 只计数、不改写——这些字节照原样透出。
+				r.orphan += countOrphanInvokes(s)
 				emit.WriteString(s)
 				break
 			}
 			if len(s)-i < len(markupOpen) {
 				// 起点被截断在增量边界（上游把标记切成了两片）：留到下一片再判定。
+				// 只数 i 之前已确认透出的正文；s[i:] 进 hold、下一片再计数，避免双计。
+				r.orphan += countOrphanInvokes(s[:i])
 				emit.WriteString(s[:i])
 				r.hold = s[i:]
 				break
 			}
+			r.orphan += countOrphanInvokes(s[:i])
 			emit.WriteString(s[:i])
 			s = s[i+len(markupOpen):]
 			r.inBlock = true
@@ -243,9 +266,25 @@ func (r *MarkupRepair) Flush() string {
 	if r.inBlock {
 		out = markupOpen + r.hold
 	}
+	// 纯观测：hold 到此必然按原文透出（要么是「疑似 markupOpen 前缀的残片」，要么是
+	// 「未闭合包裹块的块内原文」），其中的 invoke 头一律计入孤儿。这些字节在 Feed 里
+	// 从不计数（进 hold 的都不计），Flush 又是终点 → 不会双计。
+	r.orphan += countOrphanInvokes(r.hold)
 	r.hold = ""
 	r.inBlock = false
 	return out
+}
+
+// countOrphanInvokes 统计一段「已确认按正文透出」的文本里的裸 invoke 头数量。
+//
+// 只数 invoke 头（markupInvokeRe），不数 parameter / 闭合标记：一个 invoke 里可能有
+// 多条 parameter，按头计数才等于「调用了几个工具」。
+// 快速路径：绝大多数正文不含 "invoke" 子串，直接短路，不跑正则。
+func countOrphanInvokes(s string) int {
+	if !strings.Contains(s, "invoke") {
+		return 0
+	}
+	return len(markupInvokeRe.FindAllStringIndex(s, -1))
 }
 
 // markupStartCandidate 返回 s 中最早的「可能是 markupOpen 起点」的下标：该位置之后

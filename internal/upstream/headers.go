@@ -13,16 +13,22 @@ import (
 
 const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
-	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop 分发包版本
+	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop **CN** 分发包版本
 	// （/tmp/wb-ua-fp/step1-fingerprint.md §1.2：WORKBUDDY_CLIENT_VERSION = 桌面端
-	// package.json version，5.5.4 分发包即 5.5.4）。config upstream.client_version
-	// 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.5.4"
+	// package.json version，即分发包自身版本）。5.11.3 = 2026-11 官方国内版当前版。
+	// global 账号不用这个值，见 defaultClientVersionGlobal / clientVersionFor。
+	// config upstream.client_version 可覆盖（空 = 内置默认）。
+	defaultClientVersion = "5.11.3"
+	// defaultClientVersionGlobal 国际版（realm=global）桌面端版本段。官方全球包与
+	// 国内包分开发版、版本号不齐（国际版 5.11.7 领先国内 5.11.3），UA 里的
+	// `WorkBuddy/<ver>` 与 `WorkBuddy AI/<ver>` 两段都用它。
+	defaultClientVersionGlobal = "5.11.7"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐官方内置 CLI
-	// （step1 §1.4：cli/package.json publishConfig.customPackage version = 2.137.1
-	// → resolveBundledCliUserAgent() 返回 CLI/2.137.1）。config upstream.cli_version
-	// 可覆盖（空 = 内置默认）。
-	defaultCliVersion = "2.137.1"
+	// （step1 §1.4：cli/package.json publishConfig.customPackage version
+	// → resolveBundledCliUserAgent() 返回 CLI/<ver>）。CN/global 共用同一内置 CLI
+	// 版本（5.11.3 / 5.11.7 两个桌面包内嵌的 CLI 均为 2.176.0）。config
+	// upstream.cli_version 可覆盖（空 = 内置默认）。
+	defaultCliVersion = "2.176.0"
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
@@ -106,13 +112,26 @@ func (c *Client) globalBillingDomain(a *auth.Auth) string {
 	return "www.workbuddy.ai"
 }
 
-// clientVersion 生效的 WorkBuddy 客户端版本：Client.ClientVersion 非空则取之，
-// 否则内置默认 defaultClientVersion。
-func (c *Client) clientVersion() string {
+// clientVersionFor 生效的 WorkBuddy 客户端版本（按账号域自适应）：
+//  1. Client.ClientVersion 非空 → 用户显式覆盖，CN/global 同值（用户自己对齐了某个版本）；
+//  2. 账号为 global → defaultClientVersionGlobal（5.11.7，国际版桌面包版本）；
+//  3. 其它（CN / a == nil）→ defaultClientVersion（5.11.3，国内版桌面包版本）。
+//
+// 为什么按域分流：官方国内版与国际版是两条独立发版线，版本号不齐。用国际版版本号
+// 冒充国内客户端（或反之）会让 UA 与账号所属渠道对不上，是上游风控的噪音源。
+func (c *Client) clientVersionFor(a *auth.Auth) string {
 	if c != nil && c.ClientVersion != "" {
 		return c.ClientVersion
 	}
+	if a != nil && a.IsGlobal() {
+		return defaultClientVersionGlobal
+	}
 	return defaultClientVersion
+}
+
+// clientVersion 无账号上下文的客户端版本（CN 形态，零回归兼容既有调用/测试）。
+func (c *Client) clientVersion() string {
+	return c.clientVersionFor(nil)
 }
 
 // cliVersion 生效的 CLI 版本：Client.CliVersion 非空则取之，否则内置默认 defaultCliVersion。
@@ -128,16 +147,18 @@ func (c *Client) cliVersion() string {
 // （step1 §1.3：applicationName/version + platform/version + CLI/<cliVersion>）。
 // 平台段（第二段）品牌按 realm 切换——CN 用 applicationName 同值 `WorkBuddy`，
 // global 用官方国际版 productName `WorkBuddy AI`（intl 项目逆向证据
-// ANALYSIS-global-chat-solutions.md：`WorkBuddy/5.5.2 WorkBuddy AI/5.5.2 CLI/5.5.2`）。
+// ANALYSIS-global-chat-solutions.md：`WorkBuddy/<v> WorkBuddy AI/<v> CLI/<v>`）。
+// 版本段同样按 realm 取：CN → 5.11.3，global → 5.11.7（见 clientVersionFor）。
 // global 账号送错平台段（`WorkBuddy` 非 `WorkBuddy AI`）可能触发上游 403 code 11140
 // "request illegal" 风控。官方无任何 UA 随机化（step1 §4），故默认确定性。
 // realm 判定委托 auth.Realm()（含全局开关逃生门）。
 func (c *Client) defaultWorkBuddyUAFor(a *auth.Auth) string {
+	v := c.clientVersionFor(a)
 	platform := "WorkBuddy"
 	if a != nil && a.IsGlobal() {
 		platform = "WorkBuddy AI"
 	}
-	return "WorkBuddy/" + c.clientVersion() + " " + platform + "/" + c.clientVersion() + " CLI/" + c.cliVersion()
+	return "WorkBuddy/" + v + " " + platform + "/" + v + " CLI/" + c.cliVersion()
 }
 
 // defaultWorkBuddyUA 返回 CN 形态的默认 UA（默认账号形态即 CN，零回归兼容既有调用/测试）。
@@ -160,16 +181,21 @@ func (c *Client) userAgent(a *auth.Auth) string {
 	return c.defaultWorkBuddyUAFor(a)
 }
 
-// billingUA 白名单类（billing/checkin/banner）出站 UA。
+// billingUAFor 白名单类（billing/checkin/banner）出站 UA，按账号域取版本段。
 // 语义对齐官方 application-manifest.js:27590-27601（banner 白名单接口显式头组）：
 // 这类接口用单段 `WorkBuddy/<clientVersion>`（不带 CLI 段——官方 banner 显式覆写 UA
 // 为 `WorkBuddy/<pkgVer>`，RestOperations 层的 CLI 扩展段被业务层固化覆盖掉）。
 // 仅当 client_name 配置（非空）才生效；未配保持现状（BillingHeaders 不设 UA，Go 默认 UA）。
-func (c *Client) billingUA() string {
+func (c *Client) billingUAFor(a *auth.Auth) string {
 	if c == nil || c.ClientName == "" {
 		return ""
 	}
-	return "WorkBuddy/" + c.clientVersion()
+	return "WorkBuddy/" + c.clientVersionFor(a)
+}
+
+// billingUA 无账号上下文的 billing UA（CN 形态，零回归兼容既有调用/测试）。
+func (c *Client) billingUA() string {
+	return c.billingUAFor(nil)
 }
 
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
@@ -258,6 +284,39 @@ type ChatMeta struct {
 	// （非 nil 时写入）。调用方传指针，避免为两个诊断字段改签名。
 	OutModel  *string
 	OutEffort *string
+
+	// ExtraConvKey 会话稳定键（handler 的 stickyKey）：非空时启用 extra_fields
+	// （思考签名材料）缓存回填；空则完全跳过（行为与接入前一致）。
+	ExtraConvKey string
+	// SkipExtraFields 400 BAD_SIGNATURE 自愈重试时置 true：本次出站剥离缓存签名
+	// （避免已失效的签名被再次回放导致同错）。
+	SkipExtraFields bool
+	// ExtraInjected 由 ChatStream 回填「本次实际注入的 extra_fields 条数」
+	// （非 nil 时写入），供 handler 判定是否值得做剥离签名重试。
+	ExtraInjected *int
+	// ForceReplyAfterTools 为 true 时本次出站强制在 tool 尾巴后插入空 assistant
+	// （11153 "must end with a user message" 自愈重试）。
+	ForceReplyAfterTools bool
+	// ReplyAfterToolsApplied 由 ChatStream 回填本次实际是否插入了桥接 assistant
+	// （非 nil 时写入；每次调用都会先置 false，避免上一次尝试的陈旧值泄漏）。
+	ReplyAfterToolsApplied *bool
+
+	// ForceSystemFallback 调用方强制的动态 11128 降级档位（handler 重试阶梯设置）；
+	// FallbackNone 时由 SystemFallbackStore 的既有学习结果决定。
+	ForceSystemFallback SystemFallbackMode
+	// SystemKeyHashOut 非 nil 时回填本次出站 system 指令指纹（空串 = 无有效 system）。
+	SystemKeyHashOut *string
+	// SystemFallbackApplied 非 nil 时回填本次**实际生效**的降级档位（FallbackNone = 未改写）。
+	SystemFallbackApplied *SystemFallbackMode
+	// CommaTouchedSystem 非 nil 时回填补逗号是否真的改到了 system/developer 文本。
+	CommaTouchedSystem *bool
+	// CanCommaPauseOut 非 nil 时回填「出站钩子内（sanitize/hideDSH 之后、降级改写之前）
+	// 补逗号是否会生效」。handler 据此决定是否值得走 FallbackCommaPaused 一级：
+	// 原始入站体上的 CanCommaPause 会被 sanitize 抹掉锚点而误报 true。
+	CanCommaPauseOut *bool
+	// CanReplyAfterToolsOut 非 nil 时回填「工具对归并/system 降级之后、replyAfterTools
+	// 桥接之前，尾部是否为 tool -> user*」。handler 据此决定 11153 是否值得桥接重试。
+	CanReplyAfterToolsOut *bool
 }
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。
@@ -380,14 +439,15 @@ func validTraceID(s string) bool {
 //
 // B 段对齐官方白名单头组（application-manifest.js:27590-27601）：X-IDE-* 四头齐全且
 // 取值跟随 ClientName（X-IDE-Name/Type/Product = WorkBuddy），X-IDE-Version = 客户端
-// 版本段（config client_version 可覆盖）。与官方 banner 头组完全同形。
+// 版本段（按域取 CN 5.11.3 / global 5.11.7，config client_version 可覆盖）。
+// 与官方 banner 头组完全同形。
 func (c *Client) injectAttribution(req *http.Request, a *auth.Auth) {
 	// 优先级（2026-10-21 上游收紧渠道校验后重排）：
 	//   ① identity 预设（显式选择 wb / vscode / cli）；
 	//   ② client_name 显式覆盖（历史配置项，用户自己填的品牌）；
 	//   ③ **默认 = 与默认 UA 自洽的 WB 形态**。
 	//
-	// ③ 为什么必须自洽：默认 UA 已经是 `WorkBuddy/5.5.4 …`（自称桌面端），
+	// ③ 为什么必须自洽：默认 UA 已经是 `WorkBuddy/5.11.3 …`（自称桌面端），
 	// 而旧默认头组只发 `X-Product: SaaS` 且不发任何 X-IDE-* ⇒ "UA 说自己是
 	// WorkBuddy 桌面端、头却说自己是 SaaS、且没有 IDE 标识"这种**混搭形态**
 	// 正是上游 11128 渠道校验的可疑触发点。默认改成全套 WorkBuddy 后，
@@ -398,30 +458,31 @@ func (c *Client) injectAttribution(req *http.Request, a *auth.Auth) {
 		req.Header.Set("X-Private-Data", v)
 	}
 	if preset, ok := c.identityPresetFor(); ok {
-		c.applyIdentityPreset(req, preset)
+		c.applyIdentityPreset(req, preset, a)
 		return
 	}
 	if c != nil && c.ClientName != "" {
 		req.Header.Set("X-Agent-Purpose", "conversation")
 		req.Header.Set("X-IDE-Name", c.ClientName)
 		req.Header.Set("X-IDE-Type", c.ClientName)
-		req.Header.Set("X-IDE-Version", c.clientVersion())
+		req.Header.Set("X-IDE-Version", c.clientVersionFor(a))
 		req.Header.Set("X-Product", c.ClientName)
 		return
 	}
-	c.applyIdentityPreset(req, identityPresets[IdentityWB])
+	c.applyIdentityPreset(req, identityPresets[IdentityWB], a)
 }
 
 // applyIdentityPreset 写入一套自洽的身份头。
 //
 // X-IDE-Version：预设未显式给出时，跟随客户端的版本段（wb / cli 预设），
-// 与官方头组的形状一致（X-IDE-Version == UA 里的版本号）。
-func (c *Client) applyIdentityPreset(req *http.Request, preset identityPreset) {
+// 与官方头组的形状一致（X-IDE-Version == UA 里的版本号）；版本段按账号域取
+// （CN 5.11.3 / global 5.11.7，见 clientVersionFor）。
+func (c *Client) applyIdentityPreset(req *http.Request, preset identityPreset, a *auth.Auth) {
 	for k, v := range preset.headers {
 		req.Header.Set(k, v)
 	}
 	if preset.headers["X-IDE-Version"] == "" && req.Header.Get("X-IDE-Name") != "" {
-		req.Header.Set("X-IDE-Version", c.clientVersion())
+		req.Header.Set("X-IDE-Version", c.clientVersionFor(a))
 	}
 }
 
@@ -474,7 +535,7 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("Accept-Language", acceptLanguageFor(a))
 	if c != nil && c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
-	} else if ua := c.billingUA(); ua != "" {
+	} else if ua := c.billingUAFor(a); ua != "" {
 		req.Header.Set("User-Agent", ua)
 	}
 	if a.UID != "" {

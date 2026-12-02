@@ -44,6 +44,22 @@ func bareModelID(id string) string {
 	return id
 }
 
+// HiddenModelsEqual 按 isHidden 的匹配口径比较两组 hidden_models：
+// 去空白、去 cn:/global: 前缀、去重后作为集合比较 —— 顺序、重复项、前缀写法
+// 都不影响生效值。配置保存时的 restart_required 真 diff 用它判断是否真的变了。
+func HiddenModelsEqual(a, b []string) bool {
+	as, bs := hiddenSet(a), hiddenSet(b)
+	if len(as) != len(bs) {
+		return false
+	}
+	for k := range as {
+		if _, ok := bs[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // isHidden 报告某个（可能带前缀的）模型名是否被隐藏。
 func (h *Handler) isHidden(model string) bool {
 	set := h.hidden

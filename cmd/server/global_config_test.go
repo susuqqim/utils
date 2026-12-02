@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"workbuddy2api/internal/livecfg"
@@ -116,10 +115,8 @@ func TestSaveConfigHotReloadsGlobal(t *testing.T) {
 		t.Fatalf("saveConfig failed: %v", err)
 	}
 
-	for _, f := range restartFields {
-		if strings.HasPrefix(f, "global.") {
-			t.Errorf("global field %q should be hot-applied, not require restart", f)
-		}
+	if len(restartFields) != 0 {
+		t.Fatalf("只改热生效的 global 段，restart_required 应为空，实得 %v", restartFields)
 	}
 
 	if up.ChatBaseGlobal != "https://codebuddy.ai" {

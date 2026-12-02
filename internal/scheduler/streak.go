@@ -120,10 +120,13 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 }
 
 // compactJSON 裁剪奖品载荷（日志单行可读）。
+//
+// 按 rune 边界切（logfmt.Truncate）：奖品名是中文（"7 天补签卡"），裸 s[:220] 会把
+// 汉字劈成半个，日志文件里就是非法 UTF-8 字节序列，grep/面板展示都会出乱码。
 func compactJSON(raw json.RawMessage) string {
 	s := string(raw)
 	if len(s) > 220 {
-		return s[:220] + "…"
+		return logfmt.Truncate(s, 220) + "…"
 	}
 	return s
 }

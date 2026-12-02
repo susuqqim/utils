@@ -782,11 +782,16 @@ func taskProgressText(t *upstream.Task) string {
 }
 
 // truncateStr 截断错误文本（避免把上游长响应原样透给前端）。
+//
+// 必须按 rune 边界切（走 logfmt.Truncate）：上游错误体多为中文（"将在 … 重置"），
+// 裸 s[:n] 会把 3 字节汉字劈成半个，经 encoding/json 透给前端时变成 U+FFFD 乱码，
+// 面板上就是一句看着像乱码的报错，排障时反而认不出是哪条上游文案。
+// 长度判断仍用原始字节数（n 是字节上限，口径与旧实现一致），省略号在截断后补。
 func truncateStr(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return logfmt.Truncate(s, n) + "…"
 }
 
 // ---------------------------------------------------------------------------

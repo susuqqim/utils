@@ -31,6 +31,50 @@ import (
 // 不支持 max 时自动落到 ≤max 的最高支持档（如 deepseek-v4-flash 落到 high）。
 const defaultDeepSeekEffort = "max"
 
+// smallThinkingBudget 小输出预算阈值：max_tokens ≤ 该值视为「单轮小任务」，
+// 不注入默认思考开关（见 injectThinking）。
+//
+// 背景：Claude Code / 标题生成等客户端会发 max_tokens=1024 以内的探针式短请求，
+// 这类请求不需要思维链，注入 thinking.type=enabled + 默认 effort 会白烧推理 token，
+// 还会让单轮短请求触发 backfillReasoningContent 的 reasoning 占位（上游对
+// 短输出请求的 reasoning 校验更严）。客户端显式传 thinking.type 或 effort 时
+// 仍然尊重其意图（见 injectThinking 分支顺序）。
+const smallThinkingBudget = 1024
+
+// isSmallOutputBudget 判断输出预算是否落在 (0, smallThinkingBudget]。
+// 复用 maxTokensAsFloat 的三型兼容（float64/int64/int）；缺失、非数值、
+// <=0（含 -1「不限」语义）与超阈值一律 false，保持既有注入行为不变。
+func isSmallOutputBudget(obj map[string]any) bool {
+	v, ok := maxTokensAsFloat(obj)
+	return ok && v > 0 && v <= smallThinkingBudget
+}
+
+// hasExplicitEffort 判断客户端是否**确实**指定了思考档位：
+// reasoning_effort / reasoningEffort 顶层字段，或 reasoning.effort。
+// 仅非空 string（TrimSpace 后非空）才算显式要求——客户端序列化常带
+// `reasoning_effort: ""` / `null` / `reasoning: {"effort": ""}` 的占位值，
+// 按「键存在」判定会误以为用户要开思考，击穿小预算跳过逻辑（QA-A2 P3-2）。
+func hasExplicitEffort(obj map[string]any) bool {
+	if isNonEmptyEffort(obj["reasoning_effort"]) {
+		return true
+	}
+	if isNonEmptyEffort(obj["reasoningEffort"]) {
+		return true
+	}
+	if r, ok := obj["reasoning"].(map[string]any); ok {
+		if isNonEmptyEffort(r["effort"]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNonEmptyEffort 档位值是否为可用的非空 string（空串/纯空白/null/非字符串均不算）。
+func isNonEmptyEffort(v any) bool {
+	s, ok := v.(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
 // isDeepSeekModel 模型名以 deepseek 为前缀（不区分大小写）。
 // 覆盖 deepseek-v4.1-flash / deepseek-v4-pro / deepseek-r1 等变体；
 // 前缀匹配对齐官方 thinkingFormat:"deepseek" 的判定口径，避免漏注。
@@ -146,11 +190,79 @@ func backfillReasoningContent(obj map[string]any) {
 	}
 }
 
+// normalizeNonDeepSeekReasoning 跨模型 reasoning 字段统一：
+// WorkBuddy 上游对非 DeepSeek 模型**丢弃** reasoning_content、只消费 reasoning，
+// 而多数 OpenAI 兼容客户端只回传 reasoning_content（或 reasoning_details），
+// 多轮工具调用的思维链因此在非 DeepSeek 模型上整段丢失（模型下一轮看不到自己上一轮
+// 的推理，长链任务上下文劣化）。
+//
+// 处理口径：
+//   - DeepSeek 模型 → 直接返回。DeepSeek 走 backfillReasoningContent 的完整语义
+//     （reasoning_content + reasoning 双字段镜像，issue #165），本函数零改动。
+//   - 非 DeepSeek：逐条 assistant 消息提取思考文本（reasoning_content 优先；否则拼接
+//     reasoning_details[].text/summary），写入缺失/空的 reasoning，然后删除
+//     reasoning_content 与 reasoning_details（上游不认这两个字段，留着纯噪声）。
+//
+// 消息两个字段都不含时跳过（无思考痕迹，恒等改写）。
+func normalizeNonDeepSeekReasoning(obj map[string]any) {
+	model, _ := obj["model"].(string)
+	if isDeepSeekModel(model) {
+		return
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return
+	}
+	for _, mm := range msgs {
+		msg, ok := mm.(map[string]any)
+		if !ok {
+			continue
+		}
+		if role, _ := msg["role"].(string); role != "assistant" {
+			continue
+		}
+		rc, hasRC := msg["reasoning_content"]
+		rd, hasRD := msg["reasoning_details"]
+		if !hasRC && !hasRD {
+			continue
+		}
+		extracted := ""
+		if s, ok := rc.(string); ok && s != "" {
+			extracted = s
+		} else if parts, ok := rd.([]any); ok {
+			var b strings.Builder
+			for _, part := range parts {
+				m, ok := part.(map[string]any)
+				if !ok {
+					continue
+				}
+				if t, ok := m["text"].(string); ok && t != "" {
+					b.WriteString(t)
+					continue
+				}
+				if t, ok := m["summary"].(string); ok && t != "" {
+					b.WriteString(t)
+				}
+			}
+			extracted = b.String()
+		}
+		// reasoning 已是非空 string → 不覆盖（客户端显式给的优先）。
+		cur, _ := msg["reasoning"].(string)
+		if extracted != "" && cur == "" {
+			msg["reasoning"] = extracted
+		}
+		delete(msg, "reasoning_content")
+		delete(msg, "reasoning_details")
+	}
+}
+
 // injectThinking 按思维链开关规则改写请求体：
 //   - 仅对推理模型（deepseek、glm-5.3、kimi-k3、hy4 等）生效，普通模型零改动。
 //   - DeepSeek 专属：官方客户端出站强依赖 thinking.type=enabled 开关。
 //   - 推理模型通用：缺 effort 档位时补默认最高档 "max"，随后交由 normalizeReasoningEffort 降级管线。
 //   - 显式 thinking.type="disabled" 时严格尊重关闭意图，删除 reasoning_effort 并退出。
+//   - 小输出预算（max_tokens ∈ (0,1024]）且客户端未显式指定 thinking.type / effort
+//     时跳过默认注入（单轮短请求不烧推理、不触发 reasoning 回填），见 isSmallOutputBudget。
 func injectThinking(obj map[string]any) {
 	model, _ := obj["model"].(string)
 	if !isReasoningModel(model) {
@@ -172,6 +284,11 @@ func injectThinking(obj map[string]any) {
 		ensureDeepSeekEffort(obj) // 显式 enabled 缺 effort → 补默认档
 		return
 	}
+	// 无显式 thinking.type 时：小输出预算且客户端未显式要 effort → 不注入默认思考。
+	// （max_completion_tokens 已由 normalizeMaxTokens 映射为 max_tokens，管线顺序保证。）
+	if !hasExplicitEffort(obj) && isSmallOutputBudget(obj) {
+		return
+	}
 	// 仅 deepseek 系在官方客户端出站时强依赖 thinking.type=enabled
 	if isDeepSeekModel(model) {
 		if !ok {
@@ -183,15 +300,26 @@ func injectThinking(obj map[string]any) {
 	ensureDeepSeekEffort(obj)
 }
 
-// ensureDeepSeekEffort 缺 effort 档位时补默认档（snake 优先，camel 兜底）。
-// 已有任一 effort → 不覆盖（显式档位不做任何改写，降级交给 normalizeReasoningEffort）。
+// ensureDeepSeekEffort 保证出站带一个有效 effort 档位（snake 优先，camel 兜底）：
+//   - 先清理占位：任一字段存在但不是非空 string（空串/纯空白/null/非字符串）→
+//     始终删除该占位字段，避免「有效 camel + 空 snake」双字段或空值出站；
+//   - 清理后任一字段仍有效 → 原样保留（纯 camel 输入不新增 snake，降级交给
+//     normalizeReasoningEffort）；
+//   - 否则若 reasoning.effort 是有效非空 string → 提升/复制为顶层
+//     reasoning_effort（客户端显式档位绝不被默认 max 覆盖，同时仍走后续合规降级）；
+//   - 二者皆无 → 补默认档 defaultDeepSeekEffort。
 func ensureDeepSeekEffort(obj map[string]any) {
-	_, hasSnake := obj["reasoning_effort"]
-	if hasSnake {
+	if v, ok := obj["reasoning_effort"]; ok && !isNonEmptyEffort(v) {
+		delete(obj, "reasoning_effort")
+	}
+	if v, ok := obj["reasoningEffort"]; ok && !isNonEmptyEffort(v) {
+		delete(obj, "reasoningEffort")
+	}
+	if isNonEmptyEffort(obj["reasoning_effort"]) || isNonEmptyEffort(obj["reasoningEffort"]) {
 		return
 	}
-	_, hasCamel := obj["reasoningEffort"]
-	if hasCamel {
+	if r, ok := obj["reasoning"].(map[string]any); ok && isNonEmptyEffort(r["effort"]) {
+		obj["reasoning_effort"] = r["effort"]
 		return
 	}
 	obj["reasoning_effort"] = defaultDeepSeekEffort

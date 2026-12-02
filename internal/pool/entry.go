@@ -128,6 +128,15 @@ type Status struct {
 	InFlight     int       `json:"in_flight"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+	// RenewDead 不可续期（refresh token 已死，只能等 AT 过期后重新授权）。
+	// 运行态，见 entry.renewDead；与 disabled 正交（不参与选号，仅提示）。
+	RenewDead bool `json:"renew_dead,omitempty"`
+	// AccessExpires access token 到期时刻（access token 有效期的 Unix 秒 → time.Time）。
+	// 零值 = 未提供/未知到期时间（auth 文件缺 expiresAt，NeedsRefresh 会触发 refresh 补齐）。
+	AccessExpires time.Time `json:"access_expires,omitempty"`
+	// SessionDeadFails 连续 12153（session 死亡）计数（运行态，不持久化）。
+	// 达到 pool.SessionDeadThreshold() 即禁用并清零；成功/refresh 成功/复活清零。
+	SessionDeadFails int `json:"session_dead_fails,omitempty"`
 
 	// 本地改造接轨字段（运行态，展示调度与积分状态）
 	Pinned             bool    `json:"pinned"`                         // 是否被强制指定为路由账户（重启后重置）
@@ -224,6 +233,17 @@ type entry struct {
 	// 运行态语义（不持久化，与 inFlight 同语义）：重启清零可接受——重启后首个 keepalive
 	// 成功即清计数，误判号不会因重启前的历史累积被继续追杀。
 	sessionDeadFails int
+	// renewDead 不可续期：refresh token 已死（/ 被吊销），但 access token 可能仍在有效期内。
+	// 只影响面板提示（"需重新授权"），**不影响** disabled/paused/冷却/选号权重——AT 未过期前
+	// 该号照样能出流量，是否停用由运维决定。
+	//
+	// 【不变量】只能由"凭证真的换了/被证明可续"的路径清零：
+	//   ClearSessionDead（refresh 成功）、Revive、ReviveDisabled（人工复活/重登导入）、
+	//   Add（重新登录/导入新 RT）。
+	// **NoteSuccess 绝不清它**：RT 已死而 AT 仍有效时，每次 chat 请求都 200 走 NoteSuccess，
+	// 若那里清零，「不可续期」标记就永远看不到（每次成功都被抹掉）。
+	// 运行态语义（不持久化，与 inFlight 同语义）：重启清空，由保活/refresh 重新探测。
+	renewDead bool
 	// inFlight 单账号在途请求数（运行态，不持久化）。用 atomic 避免 Pick 热路径拿写锁。
 	inFlight atomic.Int64
 

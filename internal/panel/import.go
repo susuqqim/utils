@@ -8,22 +8,24 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"workbuddy2api/internal/auth"
 )
 
 // cockpitAccount 映射 cockpit tools 导出格式的单个账号。
 type cockpitAccount struct {
-	ID             string `json:"id"`
-	Email          string `json:"email"`
-	UID            string `json:"uid"`
-	Nickname       string `json:"nickname"`
-	AccessToken    string `json:"access_token"`
-	RefreshToken   string `json:"refresh_token"`
-	TokenType      string `json:"token_type"`
-	ExpiresAt      int64  `json:"expires_at"`
-	Domain         string `json:"domain"`
+	ID           string `json:"id"`
+	Email        string `json:"email"`
+	UID          string `json:"uid"`
+	Nickname     string `json:"nickname"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresAt    int64  `json:"expires_at"`
+	Domain       string `json:"domain"`
+	// Realm 可选：部分导出带 realm（cn/global）。缺省/非法值一律回落 domain 推断，
+	// 避免第三方把空串或任意字符串写进 auth 文件。
+	Realm          string `json:"realm"`
 	DosageNotify   string `json:"dosage_notify_code"`
 	PaymentType    string `json:"payment_type"`
 	Status         string `json:"status"`
@@ -73,53 +75,13 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	var errs []string
 
 	for _, acc := range accounts {
-		uid := strings.TrimSpace(acc.UID)
-		at := strings.TrimSpace(acc.AccessToken)
-		rt := strings.TrimSpace(acc.RefreshToken)
-		if uid == "" || at == "" || rt == "" {
+		a, realm, err := cockpitAuthFrom(acc, p.cfg.AuthDir)
+		if err != nil {
 			skipped++
-			errs = append(errs, fmt.Sprintf("missing required fields (id=%s)", acc.ID))
+			errs = append(errs, err.Error())
 			continue
 		}
-		if !validImportUID(uid) {
-			skipped++
-			errs = append(errs, fmt.Sprintf("invalid uid (id=%s)", acc.ID))
-			continue
-		}
-
-		// 按 domain 推断 realm：workbuddy.ai 家族 → global，否则 cn。
-		realm := auth.ResolveRealm("", acc.Domain)
-
-		// cockpit tools 的 expires_at 为毫秒时间戳，转为秒。
-		expiresAt := acc.ExpiresAt / 1000
-		if expiresAt <= 0 {
-			expiresAt = time.Now().Add(365 * 24 * time.Hour).Unix()
-		}
-
-		nickname := acc.Nickname
-		if strings.TrimSpace(nickname) == "" {
-			nickname = acc.Email
-		}
-
-		a := &auth.Auth{
-			AccessToken:  at,
-			RefreshToken: rt,
-			ExpiresAt:    expiresAt,
-			Domain:       acc.Domain,
-			UID:          uid,
-			Nickname:     nickname,
-			FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", uid)),
-		}
-
-		if realm == "global" {
-			if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
-				skipped++
-				errs = append(errs, fmt.Sprintf("uid=%s: set realm failed: %v", uid, err))
-				continue
-			}
-		} else {
-			_, _ = a.BackfillRealm()
-		}
+		uid := a.UID
 
 		if err := a.SaveAtomic(); err != nil {
 			skipped++
@@ -163,6 +125,68 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		"skipped":  skipped,
 		"errors":   errs,
 	})
+}
+
+// cockpitAuthFrom 把一条 cockpit 导出记录归一化为待落盘的 *auth.Auth，并返回归一化 realm。
+// 纯函数：不触网、不落盘（realm backfill 只改内存字段，写文件由调用方 SaveAtomic）。
+// 抽出来的目的：单测能覆盖 expires_at 单位与 realm 解析，不必真的打上游签到。
+//
+// expires_at 的口径：cockpit 不同版本分别写秒或毫秒，统一走 auth.NormalizeExpiresAt；
+// 缺失/0/负数一律保持 0（未知），交给 NeedsRefresh 触发 refresh 补齐真实到期时间。
+// **不再**伪造 "+365 天"——那会把错误信息写进 auth 文件，面板永远看不到"凭证需刷新"。
+func cockpitAuthFrom(acc cockpitAccount, authDir string) (*auth.Auth, string, error) {
+	uid := strings.TrimSpace(acc.UID)
+	at := strings.TrimSpace(acc.AccessToken)
+	rt := strings.TrimSpace(acc.RefreshToken)
+	if uid == "" || at == "" || rt == "" {
+		return nil, "", fmt.Errorf("missing required fields (id=%s)", acc.ID)
+	}
+	if !validImportUID(uid) {
+		return nil, "", fmt.Errorf("invalid uid (id=%s)", acc.ID)
+	}
+
+	expiresAt := auth.NormalizeExpiresAt(acc.ExpiresAt)
+
+	nickname := acc.Nickname
+	if strings.TrimSpace(nickname) == "" {
+		nickname = acc.Email
+	}
+
+	a := &auth.Auth{
+		AccessToken:  at,
+		RefreshToken: rt,
+		ExpiresAt:    expiresAt,
+		Domain:       acc.Domain,
+		UID:          uid,
+		Nickname:     nickname,
+		FilePath:     filepath.Join(authDir, fmt.Sprintf("workbuddy-%s.json", uid)),
+	}
+
+	// realm：显式 cn/global 优先（ResolveRealm 口径），缺省/非法值回落 domain 后缀推断。
+	explicit := strings.ToLower(strings.TrimSpace(acc.Realm))
+	if explicit != "cn" && explicit != "global" {
+		explicit = ""
+	}
+	realm := auth.ResolveRealm(explicit, acc.Domain)
+	switch {
+	case realm == "global":
+		// 显式 global 或 domain 指向 workbuddy.ai 家族：直接写 realm=global，
+		// 不依赖 BackfillRealm 的 domain 推断（两者口径一致，但显式写更不易漂移）。
+		if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
+			return nil, "", fmt.Errorf("uid=%s: set realm failed: %v", uid, err)
+		}
+	case explicit == "cn":
+		// 显式 cn：落盘标记写 cn（导出方明确说国内版时以它为准）。
+		// 注记：auth.Realm() 对 global **域名**仍判 global（既有语义，本次不改，也不影响
+		// 导入当次的签到/激活通道选择——那用的是本函数返回的 realm）。
+		if _, err := auth.BackfillRealmFor(a, "cn"); err != nil {
+			return nil, "", fmt.Errorf("uid=%s: set realm failed: %v", uid, err)
+		}
+	default:
+		// 无显式 realm 且非 global：由 Auth 按 domain 自行回落（空 domain → cn）。
+		_, _ = a.BackfillRealm()
+	}
+	return a, realm, nil
 }
 
 // validImportUID 校验导入 uid 是否可用于拼文件名（同 login.go validUID 口径）。

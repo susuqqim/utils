@@ -95,6 +95,18 @@ func (a *Auth) RefreshTokenValue() string {
 	return a.RefreshToken
 }
 
+// ExpiresAtValue 加锁读取 ExpiresAt（Unix 秒；<=0 = 未知/未提供）。
+// 同 AccessTokenValue 口径：RefreshToken 在 a.mu 内改写 ExpiresAt，状态透出/到期判定
+// 一律经此取值，别直读字段（并发读会与 refresh 抢同一份 int64）。
+func (a *Auth) ExpiresAtValue() int64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ExpiresAt
+}
+
 // globalEnabled 全局开关：global realm 是否路由（D5 双保险）。
 // 默认开启（与 config global.enabled 缺省 true 一致）：Realm() 正常按显式 realm/
 // domain 判定 global/cn。显式 SetGlobalEnabled(false)（config "enabled": false）关闭
@@ -188,6 +200,31 @@ func isGlobalDomain(d string) bool {
 	d = strings.ToLower(strings.TrimSpace(d))
 	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai") ||
 		d == "codebuddy.ai" || strings.HasSuffix(d, ".codebuddy.ai")
+}
+
+// NormalizeExpiresAt 把外部来源（第三方导出/手写文件）的到期时间戳归一化为 Unix 秒：
+//
+//   - v <= 0        : 未提供或未知 → 0。调用方必须**原样保留 0**，让 NeedsRefresh 判为
+//     需要刷新以向上游补齐真实到期时间；绝不能在这里或调用方补一个假到期时间
+//     （曾出现 "+365 天" 的伪造值：auth 文件里写死一个长期有效的错误信息，面板永远
+//     看不到"凭证需刷新"，且 refresh 失败时也无人察觉）。
+//   - v > 1e11      : 毫秒时间戳 → v/1000（1e11 秒 ≈ 5138 年，真实秒级时间戳不可能超过它；
+//     而 1e11 毫秒 ≈ 1973 年，真实毫秒时间戳不可能低于它）。
+//   - 其余          : 视为 Unix 秒原样返回。
+//
+// 注意与 Parse 内 `ExpiresAt > 1e12` 的判据**刻意不同**：Parse 面对的是桌面端 auth 文件
+// （真实毫秒 ≈1.7e12），并用 expiresAtMS 记住原单位以便 SaveAtomic 还原毫秒；本函数面对
+// 的是第三方导出（同一字段可能既有秒也有毫秒），阈值必须放低到 1e11 才能覆盖。
+// 两者互不影响：导入路径产生的是**新的秒级** Auth，expiresAtMS 保持 false。
+func NormalizeExpiresAt(v int64) int64 {
+	switch {
+	case v <= 0:
+		return 0
+	case v > 1e11:
+		return v / 1000
+	default:
+		return v
+	}
 }
 
 // NeedsRefresh 报告 token 是否将在 within 内过期（或已过期/无 expiry）。

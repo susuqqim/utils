@@ -167,11 +167,12 @@ type Config struct {
 		// 自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与白名单
-		// 头组 X-IDE-Version 的取值）。空 = 内置默认（对齐官方 5.5.4 分发包）；
-		// 显式配置（如升级后的桌面包版本）则随配置走。
+		// 头组 X-IDE-Version 的取值）。空 = 按账号域取内置默认（国内版 5.11.3 /
+		// 国际版 5.11.7，各自对齐官方当前桌面分发包）；
+		// 显式配置（如升级后的桌面包版本）则 CN/global 一律随配置走。
 		ClientVersion string `json:"client_version"`
 		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（对齐官方内置 CLI
-		// 2.137.1）；显式配置则随配置走。
+		// 2.176.0；国内版与国际版桌面包内嵌同一 CLI 版本）；显式配置则随配置走。
 		CliVersion string `json:"cli_version"`
 
 		// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底。
@@ -200,6 +201,9 @@ type Config struct {
 	Features struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
+		// GzipChatBody 出站 chat 请求体 gzip 压缩（默认 true；显式 false 关闭）。
+		// 只压 chat 流式请求；billing/refresh/models/report 等短 RPC 不受影响。
+		GzipChatBody bool `json:"gzip_chat_body"`
 		// ToolCallMetaRepeat 兼容开关（默认 false）：流式 tool_calls 的
 		// id/type/function.name 是否在**每个续帧**都重复带上。
 		//   false（规范）= 只在首帧带；续帧只带 index + arguments。
@@ -315,6 +319,7 @@ func Default() *Config {
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
 	c.Features.SanitizeBlacklistFingerprints = true
+	c.Features.GzipChatBody = true
 	c.Features.ToolCallMetaRepeat = false // 规范优先；置 true 恢复"每帧重复元数据"的旧行为
 	trayDefault := true                   // 独立取址：不与其它 *bool 默认值共享指针
 	c.UI.Tray = &trayDefault
@@ -600,6 +605,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
+		}
+	}
+	if v := os.Getenv("WB2A_GZIP_CHAT_BODY"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Features.GzipChatBody = b
 		}
 	}
 	if v := os.Getenv("WB2A_UI_TRAY"); v != "" {

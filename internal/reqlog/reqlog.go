@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"workbuddy2api/internal/logfmt"
 )
 
 // Entry 一条请求指标（**不含**请求/响应正文）。
@@ -63,7 +65,9 @@ func SanitizeIP(s string) string {
 		}
 	}
 	if len(s) > 64 {
-		return s[:64]
+		// 非 IP 的异常输入（客户端可控，可能是中文/emoji 主机名）：按 rune 边界回退，
+		// 免得出归档里留下半个汉字——NDJSON 里的非法 UTF-8 会让 grep 与面板都出乱码。
+		return logfmt.Truncate(s, 64)
 	}
 	return s
 }

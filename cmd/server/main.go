@@ -40,7 +40,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.11.33-panel"
+const appVersion = "1.11.34-panel"
 
 // restartHidden 为真时（托盘模式），重启子进程用 CREATE_NO_WINDOW 拉起，
 // 避免新控制台闪窗；仅 Windows 生效（见 restart_windows.go）。
@@ -293,6 +293,7 @@ func main() {
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
+	up.GzipChatBody.Store(cfg.Features.GzipChatBody)
 	// tool_call 元数据兼容开关（见 config features.tool_call_meta_repeat 注释）。
 	up.ToolCallMetaRepeat = cfg.Features.ToolCallMetaRepeat
 	// 出站 UA（A 段）：非空才做显式覆盖，空 = 默认 WorkBuddy 三段式
@@ -784,7 +785,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 
 	// 2b) 可见性留痕（第十轮审计）：出站 base URL 决定"账号 access token 发往哪里"。
 	// 面板可以改这两个字段，改了却静默生效是危险行为 —— 变更必须留一条 WARN。
-	if oldCfg, oerr := ParseConfig(oldRaw); oerr == nil {
+	// 同一份旧配置解析结果也用于第 4 步的 restart_required 真 diff（只解析一次）。
+	oldCfg, oldCfgErr := ParseConfig(oldRaw)
+	if oldCfgErr == nil {
 		for _, f := range []struct{ name, oldV, newV string }{
 			{"global.chat_base", oldCfg.Global.ChatBase, newCfg.Global.ChatBase},
 			{"global.billing_base", oldCfg.Global.BillingBase, newCfg.Global.BillingBase},
@@ -838,6 +841,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	})
 	up.ToolCallMetaRepeat = newCfg.Features.ToolCallMetaRepeat // 热重载同样生效
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
+	up.GzipChatBody.Store(newCfg.Features.GzipChatBody)
 	up.ChatBaseGlobal = newCfg.Global.ChatBase
 	up.BillingBaseGlobal = newCfg.Global.BillingBase
 	up.GlobalEnabled = newCfg.Global.Enabled
@@ -892,36 +896,157 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		go gosafe.Do("warm model rates (hot enable)", func() { warmModelRates(bg, up, p) })
 	}
 
-	return restartRequiredFields(newCfg), nil
+	if oldCfgErr != nil {
+		// 旧配置解析失败（手工改坏 / 半截写入）⇒ 无法判定哪些启动期字段真的变了。
+		// 宁可多提示，不可声称"已热生效"：返回全部启动项让用户重启一次确认。
+		log.Printf("WARN: 旧配置无法解析（%v），restart_required 退化为全量提示", oldCfgErr)
+		return allRestartFieldNames(), nil
+	}
+	return restartRequiredFields(oldCfg, newCfg), nil
+}
+
+// restartField 描述一个"只能重启生效"的配置项：name 是面板/日志展示的 JSON 路径，
+// changed 在**归一化后**的新旧配置上比较生效值（而不是原始字符串）。
+type restartField struct {
+	name    string
+	changed func(old, new *Config) bool
+}
+
+// restartFields 是启动期字段的全集（顺序即返回顺序）。
+//
+// 维护约定：main.go 里只在进程启动时写入、saveConfig 第 4 步不热应用的配置，必须
+// 登记在此；否则用户在面板改了会"保存成功、实际不生效"。反之，热应用过的字段
+// （api_key / pool.* / features.* / global.* / schedule 的多数项 / cooldown）不要加。
+var restartFields = []restartField{
+	{"listen", func(o, n *Config) bool { return o.Listen != n.Listen }},
+	{"auth_dir", func(o, n *Config) bool { return o.AuthDir != n.AuthDir }},
+	{"state_file", func(o, n *Config) bool { return o.StateFile != n.StateFile }},
+	// 出站 HTTP 客户端与 Transport 在启动时构造（main.go 写入 up.HTTP.Timeout /
+	// ResponseHeaderTimeout / DialContext / up.IdleTimeout），saveConfig 不热应用。
+	{"upstream.timeout_seconds", func(o, n *Config) bool {
+		return o.Upstream.TimeoutSeconds != n.Upstream.TimeoutSeconds
+	}},
+	{"upstream.dial_timeout_seconds", func(o, n *Config) bool {
+		return o.Upstream.DialTimeoutSeconds != n.Upstream.DialTimeoutSeconds
+	}},
+	{"upstream.header_timeout_seconds", func(o, n *Config) bool {
+		return o.Upstream.HeaderTimeoutSeconds != n.Upstream.HeaderTimeoutSeconds
+	}},
+	{"upstream.idle_timeout_seconds", func(o, n *Config) bool {
+		return o.Upstream.IdleTimeoutSeconds != n.Upstream.IdleTimeoutSeconds
+	}},
+	// 出站身份 / UA / 设备头同样只在启动时写入 upstream.Client（up.UserAgent 等）。
+	{"upstream.user_agent", func(o, n *Config) bool { return o.Upstream.UserAgent != n.Upstream.UserAgent }},
+	{"upstream.client_version", func(o, n *Config) bool {
+		return o.Upstream.ClientVersion != n.Upstream.ClientVersion
+	}},
+	{"upstream.cli_version", func(o, n *Config) bool { return o.Upstream.CliVersion != n.Upstream.CliVersion }},
+	{"upstream.device_token", func(o, n *Config) bool { return o.Upstream.DeviceToken != n.Upstream.DeviceToken }},
+	{"upstream.device_token_file", func(o, n *Config) bool {
+		return o.Upstream.DeviceTokenFile != n.Upstream.DeviceTokenFile
+	}},
+	{"upstream.client_name", func(o, n *Config) bool { return o.Upstream.ClientName != n.Upstream.ClientName }},
+	{"upstream.identity", func(o, n *Config) bool { return o.Upstream.Identity != n.Upstream.Identity }},
+	{"upstream.private_data", func(o, n *Config) bool { return o.Upstream.PrivateData != n.Upstream.PrivateData }},
+	{"upstream.passthrough_ip", func(o, n *Config) bool {
+		return o.Upstream.PassthroughIP != n.Upstream.PassthroughIP
+	}},
+	// 托盘在启动时创建，无法运行中热插拔。
+	{"ui.tray", func(o, n *Config) bool { return trayValue(o) != trayValue(n) }},
+	// Redis 存储在启动时按 upstash 配置构造。
+	{"upstash", func(o, n *Config) bool {
+		return o.Upstash.URL != n.Upstash.URL || o.Upstash.Token != n.Upstash.Token
+	}},
+	// 会话路由在启动时创建（main.go 仅在 enabled 时 session.New）；TTL/GC 是构造参数。
+	{"session_sticky.enabled", func(o, n *Config) bool {
+		return o.SessionSticky.Enabled != n.SessionSticky.Enabled
+	}},
+	{"session_sticky.ttl", func(o, n *Config) bool { return o.SessionTTL != n.SessionTTL }},
+	{"session_sticky.gc_interval", func(o, n *Config) bool {
+		return o.SessionGCInterval != n.SessionGCInterval
+	}},
+	// 11140 防连坐参数在 handler 构造期写入 h.cfg（saveConfig 只热应用 pool 调度参数，
+	// 不重建 handler）⇒ 改动需重启。restricted_rotate_max 决定"收到 11140 后是否跨号重试"，
+	// 静默不生效会让用户以为已经收紧/放宽。
+	{"pool.restricted_rotate_max", func(o, n *Config) bool {
+		return o.Pool.RestrictedRotateMax != n.Pool.RestrictedRotateMax
+	}},
+	{"pool.restriction_ttl", func(o, n *Config) bool { return o.RestrictionTTLD != n.RestrictionTTLD }},
+	{"pool.restriction_wave_window", func(o, n *Config) bool {
+		return o.RestrictionWaveWinD != n.RestrictionWaveWinD
+	}},
+	{"pool.restriction_wave_min", func(o, n *Config) bool {
+		return o.Pool.RestrictionWaveMin != n.Pool.RestrictionWaveMin
+	}},
+	{"pool.restriction_pause", func(o, n *Config) bool {
+		return o.RestrictionPauseD != n.RestrictionPauseD
+	}},
+	// 资产同步的 goroutine 只在启动时创建（关掉它意味着"不再打上游"，热改需要停掉
+	// 正在跑的 ticker），故列入需重启项 —— 否则用户在面板改了却静默无效（第十一轮审计 F4）。
+	{"schedule.resource_sync_enabled", func(o, n *Config) bool {
+		return o.Schedule.ResourceSyncEnabled != n.Schedule.ResourceSyncEnabled
+	}},
+	// 活跃上报条数是 scheduler 构造参数，Reconfigure 不覆盖它。
+	{"schedule.activity_report_count", func(o, n *Config) bool {
+		return o.Schedule.ActivityReportCount != n.Schedule.ActivityReportCount
+	}},
+	// global.enabled 的路由部分已热生效（up.GlobalEnabled + auth.SetGlobalEnabled），
+	// 但 handler 侧的 /v1/models global 名单 gate 在构造期固定 ⇒ 清单要重启才一致。
+	{"global.enabled", func(o, n *Config) bool { return o.Global.Enabled != n.Global.Enabled }},
+	// http.Server / handler / 中间件都在启动时构造。
+	{"server.read_timeout", readTimeoutChanged},
+	{"server.max_body_mb", func(o, n *Config) bool { return o.Server.MaxBodyMB != n.Server.MaxBodyMB }},
+	{"hidden_models", func(o, n *Config) bool { return !server.HiddenModelsEqual(o.HiddenModels, n.HiddenModels) }},
+	{"prompt.mode", func(o, n *Config) bool { return o.Prompt.Mode != n.Prompt.Mode }},
+	{"prompt.file", func(o, n *Config) bool { return o.Prompt.File != n.Prompt.File }},
+	{"reqlog.enabled", func(o, n *Config) bool { return o.ReqLog.Enabled != n.ReqLog.Enabled }},
+	{"reqlog.dir", func(o, n *Config) bool { return o.ReqLog.Dir != n.ReqLog.Dir }},
+	{"reqlog.retain_days", func(o, n *Config) bool { return o.ReqLog.RetainDays != n.ReqLog.RetainDays }},
+	{"reqlog.max_mb", func(o, n *Config) bool { return o.ReqLog.MaxMB != n.ReqLog.MaxMB }},
+	{"diagnostics.outbound_dump_dir", func(o, n *Config) bool {
+		return o.Diagnostics.OutboundDumpDir != n.Diagnostics.OutboundDumpDir
+	}},
 }
 
 // restartRequiredFields 返回本次改动中无法热生效、需要重启进程的字段名。
-func restartRequiredFields(c *Config) []string {
-	var out []string
-	if c.Listen != "" {
-		out = append(out, "listen")
+//
+// 2026-11-14 改真 diff：此前只看**新配置**、把启动期字段无条件全列 ⇒ 改任何热生效
+// 字段（api_key / pool / global …）都会返回一长串"需重启"：用户要么被误导去重启，
+// 要么对真正需要重启的项（hidden_models / prompt / upstream 身份头…）失去敏感度。
+// 现在逐项比较归一化后的**生效值**，只报真的变了、且只能靠重启生效的项。
+func restartRequiredFields(oldCfg, newCfg *Config) []string {
+	out := make([]string, 0, len(restartFields))
+	for _, f := range restartFields {
+		if f.changed(oldCfg, newCfg) {
+			out = append(out, f.name)
+		}
 	}
-	if c.AuthDir != "" {
-		out = append(out, "auth_dir")
-	}
-	if c.StateFile != "" {
-		out = append(out, "state_file")
-	}
-	out = append(out, "upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.idle_timeout_seconds")
-	// 托盘在启动时创建，无法运行中热插拔，故改 ui.tray 需重启进程生效。
-	out = append(out, "ui.tray")
-	if c.Upstash.URL != "" || c.Upstash.Token != "" {
-		out = append(out, "upstash")
-	}
-	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
-	// 资产同步的 goroutine 只在启动时创建（关掉它意味着"不再打上游"，热改需要停掉
-	// 正在跑的 ticker），故列入需重启项 —— 否则用户在面板改了却静默无效（第十一轮审计 F4）。
-	out = append(out, "schedule.resource_sync_enabled")
-	// server.read_timeout 只在启动时读取（http.Server 构造期）⇒ 改动需重启（与上面几个
-	// 无条件列出的启动期字段同一体例）。
-	out = append(out, "server.read_timeout")
-
 	return out
+}
+
+// allRestartFieldNames 返回全部启动期字段名（旧配置无法解析时的保守兜底）。
+func allRestartFieldNames() []string {
+	out := make([]string, 0, len(restartFields))
+	for _, f := range restartFields {
+		out = append(out, f.name)
+	}
+	return out
+}
+
+// trayValue 取 ui.tray 的生效值：normalize 后非 nil；nil 按默认 true。
+func trayValue(c *Config) bool {
+	return c.UI.Tray == nil || *c.UI.Tray
+}
+
+// readTimeoutChanged 比较 server.read_timeout 的生效时长（"300s" 与 "5m" 视为未变）。
+// 两边都解析失败时才退回原始字符串比较 —— 正常路径 ParseConfig 已校验过。
+func readTimeoutChanged(o, n *Config) bool {
+	od, oerr := ParseServerReadTimeout(o.Server.ReadTimeout)
+	nd, nerr := ParseServerReadTimeout(n.Server.ReadTimeout)
+	if oerr == nil && nerr == nil {
+		return od != nd
+	}
+	return strings.TrimSpace(o.Server.ReadTimeout) != strings.TrimSpace(n.Server.ReadTimeout)
 }
 
 // mergeConfigMaps 把 incoming 深合并进 cur（原地），返回 cur。

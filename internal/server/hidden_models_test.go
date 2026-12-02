@@ -36,3 +36,27 @@ func TestHiddenModelsHelpers(t *testing.T) {
 		t.Error("未配置时必须原样返回（含 nil 集合路径）")
 	}
 }
+
+// TestHiddenModelsEqual 钉住配置保存时 restart_required 真 diff 的比较口径：
+// 顺序、重复项、cn:/global: 前缀、首尾空白都不算变化；真实增删必须判为变化。
+func TestHiddenModelsEqual(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b []string
+		want bool
+	}{
+		{"都为空", nil, []string{}, true},
+		{"顺序不同", []string{"a", "b"}, []string{"b", "a"}, true},
+		{"重复项", []string{"a", "a", "b"}, []string{"a", "b"}, true},
+		{"前缀写法", []string{"cn:a", "global:b"}, []string{"a", "b"}, true},
+		{"首尾空白", []string{" a ", "b"}, []string{"a", " b"}, true},
+		{"真实新增", []string{"a"}, []string{"a", "b"}, false},
+		{"真实删除", []string{"a", "b"}, []string{"a"}, false},
+		{"换成另一个", []string{"a"}, []string{"b"}, false},
+	}
+	for _, c := range cases {
+		if got := HiddenModelsEqual(c.a, c.b); got != c.want {
+			t.Errorf("%s: HiddenModelsEqual(%v, %v)=%v want %v", c.name, c.a, c.b, got, c.want)
+		}
+	}
+}

@@ -818,7 +818,9 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 }
 
 // RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
-// force 可选：为 true 时强制执行，忽略 KeepaliveDisabled 开关。
+// force 可选：为 true 时强制执行，忽略 KeepaliveDisabled 开关，**并覆盖禁用号**
+// （运维手动触发时的验活/复活路径：禁用号长期不刷 token，无从判断 RT 是否已死）。
+// 定时排程（force=false）仍尊重 schedule.include_disabled_in_tasks 开关。
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
@@ -828,7 +830,8 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 		return
 	}
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !s.includeDisabledInTasks() {
+		// 手动触发（force）覆盖禁用号；定时排程按开关（include_disabled_in_tasks）决定。
+		if st.Disabled && !isForce && !s.includeDisabledInTasks() {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
@@ -845,6 +848,16 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 			// 误导日志 —— NoteSessionDead 会**无条件**覆盖 e.reason="12153 session dead"，
 			// 把该号原本的禁用原因（运维手工禁用 / 11140 风控等）抹掉（审查 D 的 P1-2）。
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
+				// 【防误杀】RT 已死但 AT 仍在有效期内 ⇒ 对话此刻仍可用，只是无法续期。
+				// 此时标记"不可续期"并跳过，绝不能累计 12153 把健康号禁用。
+				// 但若聊天侧已实证 401（SessionDeadFails > 0），说明 AT 实际也不可用，
+				// 必须继续走计数/禁用路径，不能拿"AT 未过期"当免死金牌。
+				if upstream.SessionDeadButUsable(a) && s.cfg.Pool.SessionDeadFails(st.UID) == 0 {
+					s.cfg.Pool.MarkRenewDead(st.UID)
+					log.Printf("INFO: keepalive %s: refresh token 已失效但 access token 仍有效，本轮跳过（对话仍可用）",
+						logfmt.UID8(st.UID))
+					continue
+				}
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
 					log.Printf("WARN: keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.UID8(st.UID), pool.SessionDeadThreshold())
 				}
@@ -891,6 +904,39 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			defer wg.Done()
 			defer func() { <-sem }() // panic 也要归还信号量（gosafe 兜住 panic 后仍会执行 defer）
 			detail, err := s.cfg.Upstream.ResourceDetail(a)
+			if err != nil {
+				// 【按需刷新】401（invalid_token / 边缘网关页）不代表账号真死：
+				// 先刷新一次 token 再重试同一请求，只有刷新也失败才进入惩罚逻辑。
+				// 不做这一步时，AT 被上游提前判无效的号会在每个余额周期都记一次失败，
+				// 既不恢复也让面板积分永久陈旧。
+				if upstream.IsRefreshable401(err) && a.RefreshTokenValue() != "" {
+					rerr := s.cfg.Upstream.RefreshAfter401(a)
+					if rerr == nil {
+						s.cfg.Pool.ClearSessionDead(uid) // 刷新成功：12153 误判计数一并清
+						detail, err = s.cfg.Upstream.ResourceDetail(a)
+					} else {
+						var rue *upstream.Error
+						if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
+							// RT 也救不回：AT 若仍未过期则「不可续期」，提示而不杀号；
+							// 否则（AT 已过期 / 聊天侧已实证 401）走连续计数禁用。
+							if upstream.SessionDeadButUsable(a) && s.cfg.Pool.SessionDeadFails(uid) == 0 {
+								s.cfg.Pool.MarkRenewDead(uid)
+								log.Printf("INFO: balance %s: refresh token 已失效但 access token 仍有效，标记不可续期（不罚号）",
+									logfmt.Label(uid, a.Nickname))
+							} else if !st.Disabled {
+								if s.cfg.Pool.NoteSessionDead(uid) {
+									log.Printf("WARN: balance %s: 连续 %d 次 12153 session dead — 禁用",
+										logfmt.Label(uid, a.Nickname), pool.SessionDeadThreshold())
+								}
+							}
+						} else {
+							log.Printf("balance %s: refresh after 401: %v", logfmt.Label(uid, a.Nickname), rerr)
+							s.notePenalty(uid, rerr)
+						}
+						return
+					}
+				}
+			}
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
 				s.notePenalty(uid, err)

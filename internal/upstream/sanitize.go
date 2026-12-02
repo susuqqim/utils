@@ -42,6 +42,10 @@ var sanitizeFeatures = []string{
 	"powered by OpenCode", // 身份句：OpenCode 类
 	"powered by Cline",    // 身份句：Cline 类
 	"Sisyphus-Junior",     // OhMyOpenCode / OmO 架构指纹
+	// 【生态吸收 2026-11-28】TraeCode（Trae 系 CLI/IDE 代码 Agent）的身份句，
+	// 形状与 Claude Code / Codex CLI 同类：上游按逐字模板句匹配判非官方渠道。
+	// 预检只取前缀即可命中，改写表按最小改动处理。
+	"You are an interactive agent in TraeCode",
 }
 
 // sanitizeHdrRe 剥离层：header 键名即触发（与值无关），整段删除。
@@ -144,6 +148,13 @@ var sanitizeRewrites = [][2]string{
 		// 视觉上与 11-128 无法区分 ⇒ 门控恒 false、规则从未命中。
 		"11-128",
 		"11‑128",
+	},
+	{
+		// 【生态吸收 2026-11-28】TraeCode 身份句：只删「in TraeCode」这半句，
+		// 保留 agent 角色定义，语义不变（同 Claude Code / Codex CLI 的处理口径）。
+		// 替换串刻意不以框架/品牌名收尾，避免再产出一句新的可识别指纹。
+		"You are an interactive agent in TraeCode",
+		"You are an interactive agent",
 	},
 }
 
@@ -265,6 +276,75 @@ func sanitizeToolCalls(v any) bool {
 	return changed
 }
 
+// isSystemOrDeveloperRole 判定 role 是否 system / developer（忽略大小写与首尾空白）。
+//
+// 口径与 payload.go 的 normalizeRoles 一致：developer 是 OpenAI 新规范里 system 的别名
+// （Codex / Cursor 等新客户端用它承载 system 级指令）。端到端链路上 normalizeRoles
+// 会先把 developer 归一为 system，但 sanitizeMessages 也可能被单独调用，
+// 因此这里两个值都认，避免依赖调用顺序。
+func isSystemOrDeveloperRole(role string) bool {
+	r := strings.TrimSpace(role)
+	return strings.EqualFold(r, "system") || strings.EqualFold(r, "developer")
+}
+
+// systemWorkspaceRootRewrites 仅作用于 system / developer 消息 content 的改写表。
+//
+// 【2026-11-27 上游 11128 审核】DSH 的 system prompt 里有
+// `Relative paths resolve from the workspace root; ...` 这类路径说明句，
+// 上游内容/通道审核按逐字匹配拦截。把 "workspace root" 改成
+// "root of the workspace"（词序/措辞变、语义不变）即可放行。
+//
+// 【刻意不进 sanitizeFeatures / sanitizeRewrites / sanitizeText】这条规则只对
+// system/developer 生效：进全局表会把 user 对话、tool_calls 参数、思维链里的同串
+// 一起改掉——既无必要（那些位置不触发拦截），又会篡改用户内容与工具语义。
+var systemWorkspaceRootRewrites = [][2]string{
+	{"workspace root", "root of the workspace"},
+}
+
+// sanitizeSystemText 仅 system/developer 文本的追加净化（在 sanitizeText 之后调用）。
+// 零分配快速路径：先 strings.Contains 预检，未命中直接返回原串。
+// 与 sanitizeText 不同，这里**不做 strings.TrimSpace**——未命中的文本首尾空白一个字节都不动。
+func sanitizeSystemText(text string) string {
+	if !strings.Contains(text, "workspace root") {
+		return text
+	}
+	for _, rw := range systemWorkspaceRootRewrites {
+		text = strings.ReplaceAll(text, rw[0], rw[1])
+	}
+	return text
+}
+
+// sanitizeSystemContent 处理 system/developer 消息的 content：先走既有 sanitizeContent
+// （全局规则对所有角色的口径不变），再追加 workspace root 改写。
+// 兼容字符串与多模态数组；数组里只动 {"type":"text","text":...} 的 text，
+// image_url 等非 text part 原样保留。
+func sanitizeSystemContent(v any) (any, bool) {
+	out, changed := sanitizeContent(v)
+	switch c := out.(type) {
+	case string:
+		if s := sanitizeSystemText(c); s != c {
+			out, changed = s, true
+		}
+	case []any:
+		// sanitizeContent 对 []any 是原地修改并返回同一 slice，这里直接复用。
+		for _, p := range c {
+			m, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			text, ok := m["text"].(string)
+			if !ok {
+				continue
+			}
+			if s := sanitizeSystemText(text); s != text {
+				m["text"] = s
+				changed = true
+			}
+		}
+	}
+	return out, changed
+}
+
 // sanitizeMessages 净化 messages 中的 content 与 tool_calls；任一命中返回 true。
 func sanitizeMessages(messages []any) bool {
 	changed := false
@@ -273,10 +353,20 @@ func sanitizeMessages(messages []any) bool {
 		if !ok {
 			continue
 		}
+		role, _ := m["role"].(string)
+		system := isSystemOrDeveloperRole(role)
 		// content 与 tool_calls 各自独立判断：content 可以为 null（工具调用轮），
 		// 早期版本在此 continue，导致这类消息的 tool_calls 完全不被净化。
 		if c, ok := m["content"]; ok {
-			if nc, ch := sanitizeContent(c); ch {
+			var nc any
+			var ch bool
+			if system {
+				// system/developer：全局规则 + 仅限该角色的 workspace root 改写。
+				nc, ch = sanitizeSystemContent(c)
+			} else {
+				nc, ch = sanitizeContent(c)
+			}
+			if ch {
 				m["content"] = nc
 				changed = true
 			}

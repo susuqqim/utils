@@ -21,6 +21,17 @@ func PrepareBodyOpt(src []byte, sanitize bool) []byte {
 // 仅当请求显式携带且模型不支持该档位时，改为 ≤请求档位的最高支持档；支持档全部高于请求档时取最低档；
 // 未知模型/未知档位/未携带该字段一律透传。efforts 为 nil 表示未知（不降级）。
 func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]string) []byte {
+	return PrepareBodyOptWithEffortsAndExtra(src, sanitize, efforts, nil)
+}
+
+// PrepareBodyOptWithEffortsAndExtra 在 PrepareBodyOptWithEfforts 之上再挂一个
+// 「出站前改写钩子」（injectExtra，可为 nil）。钩子在本函数**同一个** Unmarshal/Marshal
+// 往返内执行，调用方无需为注入 extra_fields 再解析一遍请求体（见 extra_fields.go 的
+// InjectIntoObj 与 client.prepareBodyWithExtra）。
+//
+// 钩子位置：所有既有改写（含 backfillReasoningContent / normalizeNonDeepSeekReasoning
+// 与 sanitize）之后、Marshal 之前。钩子改动直接体现在出站 body 上。
+func PrepareBodyOptWithEffortsAndExtra(src []byte, sanitize bool, efforts map[string][]string, injectExtra func(obj map[string]any)) []byte {
 	if len(src) == 0 {
 		return src
 	}
@@ -49,7 +60,7 @@ func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]s
 	clampGPTMinMaxTokens(obj) // GPT 系过小 max_tokens 上游一律 400(11133)，发前抬到下限
 	normalizeToolsAndFunctions(obj)
 	normalizeToolChoice(obj)
-	normalizeToolPatterns(obj)
+	normalizeToolSchemas(obj) // tools[].parameters 深度清洗（pattern/tuple items/形态/根展平，见 tool_schema.go）
 	normalizeRoles(obj)
 	normalizeImageURL(obj)
 	normalizeToolMessages(obj)
@@ -63,6 +74,8 @@ func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]s
 		msgs, _ = cleanupOrphanToolCalls(msgs)
 		obj["messages"] = msgs
 	}
+	// call-only 模型（kimi-k3.1-pro）带 tool_calls 的 assistant 消息 content 不能为空，工具配对完成后再补空格。
+	normalizeCallText(obj)
 	// 思维链开关（见 thinking.go）：推理模型注入 thinking.type=enabled（仅 deepseek）+ 缺档补默认最高档 max。
 	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
 	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
@@ -71,10 +84,18 @@ func PrepareBodyOptWithEfforts(src []byte, sanitize bool, efforts map[string][]s
 	// DeepSeek 多轮一致性：assistant 消息带 reasoning 痕迹时回填 reasoning_content
 	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
 	backfillReasoningContent(obj)
+	// 跨模型 reasoning 统一：非 DeepSeek 只留 reasoning（上游丢弃 reasoning_content），
+	// DeepSeek 零改动（见 thinking.go 的 normalizeNonDeepSeekReasoning）。
+	normalizeNonDeepSeekReasoning(obj)
 	if sanitize {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
 		}
+		hideDSHInObj(obj)
+	}
+	// 出站前钩子（extra_fields 回填等）：与本次改写共用同一往返，零额外解析。
+	if injectExtra != nil {
+		injectExtra(obj)
 	}
 	warnUnknownBodyKeys(obj)
 	out, err := json.Marshal(obj)
@@ -102,7 +123,8 @@ var knownBodyKeys = map[string]bool{
 	"logit_bias": true, "user": true, "seed": true, "response_format": true,
 	"logprobs": true, "top_logprobs": true, "tools": true, "tool_choice": true,
 	"parallel_tool_calls": true, "functions": true, "function_call": true,
-	"reasoning_effort": true, "thinking": true, "metadata": true, "store": true,
+	"reasoning_effort": true, "reasoningEffort": true, "reasoning": true,
+	"thinking": true, "metadata": true, "store": true,
 	"service_tier": true, "modalities": true, "audio": true, "prediction": true,
 	"web_search_options": true, "prompt_cache_key": true, "safety_identifier": true,
 	"verbosity": true, "top_k": true, "repetition_penalty": true, "enable_thinking": true,
@@ -544,7 +566,9 @@ func normalizeToolMessages(obj map[string]any) {
 	}
 }
 
-// normalizeToolPatterns 归一化 tools 子树里 pattern 的非标准转义 `\_`（→ `_`）。
+// normalizeToolPatterns 只做 pattern 修复（`\_` → `_`、非八进制 `\0` → `\u0000`、
+// 删 UTF-16 代理区排除正则），保留为兼容既有调用/单测的窄入口；
+// 完整清洗管线见 tool_schema.go 的 normalizeToolSchemas。
 //
 // 上游对 tools[].function.parameters 做严格 JSON Schema/正则文法校验，pattern 含
 // `\_`（转义的字面量下划线）会整体拒收：400 code=11129 invalid_function_call_
@@ -571,41 +595,8 @@ func normalizeToolPatterns(obj map[string]any) {
 		}
 		// OpenAI 形态 tools[].function.parameters；裸 tools[].parameters 兼容。
 		if fn, ok := tool["function"].(map[string]any); ok {
-			unescapePatternLiteralEscapes(fn["parameters"])
+			fixSchemaPatterns(fn["parameters"], 0)
 		}
-		unescapePatternLiteralEscapes(tool["parameters"])
-	}
-}
-
-// unescapePatternLiteralEscapes 递归改写 schema 树里 pattern 值与 patternProperties
-// 键中的 `\_` → `_`（patternProperties 的键也是正则；map 键不可原地改，命中时重建
-// 该层）。
-func unescapePatternLiteralEscapes(node any) {
-	switch n := node.(type) {
-	case map[string]any:
-		if p, ok := n["pattern"].(string); ok && strings.Contains(p, `\_`) {
-			n["pattern"] = strings.ReplaceAll(p, `\_`, `_`)
-		}
-		if props, ok := n["patternProperties"].(map[string]any); ok {
-			rebuilt := false
-			fixed := make(map[string]any, len(props))
-			for k, v := range props {
-				if strings.Contains(k, `\_`) {
-					k = strings.ReplaceAll(k, `\_`, `_`)
-					rebuilt = true
-				}
-				fixed[k] = v
-			}
-			if rebuilt {
-				n["patternProperties"] = fixed
-			}
-		}
-		for _, v := range n {
-			unescapePatternLiteralEscapes(v)
-		}
-	case []any:
-		for _, v := range n {
-			unescapePatternLiteralEscapes(v)
-		}
+		fixSchemaPatterns(tool["parameters"], 0)
 	}
 }

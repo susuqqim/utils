@@ -749,8 +749,38 @@ type Client struct {
 	// 1h TTL + 5min 负缓存），见 global_models.go。按实例持有，测试新建 Client 即隔离。
 	globalModels fetchGlobalModelsCache
 
+	// afterToolsOnce/afterToolsStore 惰性初始化"需要 replyAfterTools 桥接"的
+	// realm+model 学习集合（11153 自愈成功后写入，后续请求主动桥接）。
+	afterToolsOnce  sync.Once
+	afterToolsStore *AfterToolsModelStore
+
+	// refreshMu/refreshInFlight 同一账号 refresh 的**单飞**登记表：并发请求同时发现
+	// token 临期时，只允许一个 goroutine 真的打 /token/refresh，其余等待并共享结果。
+	// 为什么必须做：上游 refresh 会**轮换 refresh token**，两路并发刷新会让后完成的那路
+	// 带着已被轮换掉的 RT 再刷一次 → 401，账号随即被误判不可续期/软冷却（并发越高越糟）。
+	// 键见 refreshKey（UID 优先，无 UID 回落指针地址）；读写在 refreshMu 内。
+	refreshMu       sync.Mutex
+	refreshInFlight map[string]*refreshFlight
+
+	// refresh401Mu/refresh401Fail/refresh401Saved 是 401 按需刷新（RefreshAfter401）的
+	// 运行态：refresh401Fail 是短负缓存（同一 RT 连续失败在冷却窗口内直接复用错误，
+	// 避免多路并发请求在同一账号上反复撞 /token/refresh）；refresh401Saved 只做落盘去重
+	// （同一代 access token 只写一次文件）。键同 refreshKey。
+	// 注意：它们**不**限制 RefreshToken 本身（定时保活/临期预刷新仍每次都真刷）。
+	refresh401Mu    sync.Mutex
+	refresh401Fail  map[string]refresh401Failure
+	refresh401Saved map[string]string
+
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	SanitizeFingerprints atomic.Bool
+
+	// GzipChatBody 出站 chat 请求体 gzip 压缩开关（默认 false，保持既有 httptest
+	// 单测零回归；cmd/server 按 config features.gzip_chat_body 注入）。
+	GzipChatBody atomic.Bool
+
+	// sysFallbackOnce / sysFallbackStore 惰性初始化的动态 11128 降级指纹缓存（见 fallback_11128.go）。
+	sysFallbackOnce  sync.Once
+	sysFallbackStore *SystemFallbackStore
 
 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认 WorkBuddy
 	// 三段式与 billingUA 单段式）。空 = 默认官方形态：chat/refresh/FetchModels 走
@@ -825,6 +855,51 @@ type Client struct {
 	// false 即显式逃生门：即使用户 auth 写了 realm=global 也**不**路由到 global base——
 	// chatBase/billingBase 返回 CN base，路径也走 CN（双保险，与 auth.Realm() 的开关闸呼应）。
 	GlobalEnabled bool
+
+	// extraStore 思考签名（extra_fields）会话级 LRU（见 extra_fields.go）。
+	// 生产由 New() 初始化；测试里直接 &Client{} 构造时由 extraStoreOnce 懒初始化，
+	// 避免并发首写产生 data race。通过 ExtraStore() 访问，不要直接读写本字段。
+	extraStore     *ExtraFieldsStore
+	extraStoreOnce sync.Once
+}
+
+// ExtraStore 返回进程内 extra_fields LRU（懒初始化，兼容 &Client{} 直接构造）。
+func (c *Client) ExtraStore() *ExtraFieldsStore {
+	if c == nil {
+		return nil
+	}
+	c.extraStoreOnce.Do(func() {
+		if c.extraStore == nil {
+			c.extraStore = NewExtraFieldsStore()
+		}
+	})
+	return c.extraStore
+}
+
+// NewExtraFieldsTap 按账号/模型/会话键构造一次流（或非流聚合）的 extra_fields 采集器；
+// 会话键为空或无账号 → nil（调用方据此跳过旁路采集）。
+func (c *Client) NewExtraFieldsTap(a *auth.Auth, bareModel, convKey string) *ExtraFieldsTap {
+	if c == nil || a == nil {
+		return nil
+	}
+	scope := ExtraScope(a.Realm(), a.UID, a.EnterpriseID, bareModel, convKey)
+	if scope == "" {
+		return nil
+	}
+	return NewExtraFieldsTap(c.ExtraStore(), scope)
+}
+
+// EvictExtraFields 清除某账号+模型+会话作用域下的全部缓存签名，返回删除条数。
+// 400 BAD_SIGNATURE 自愈时调用：失效签名留在 LRU 会被下一轮请求再次注入。
+func (c *Client) EvictExtraFields(a *auth.Auth, bareModel, convKey string) int {
+	if c == nil || a == nil {
+		return 0
+	}
+	scope := ExtraScope(a.Realm(), a.UID, a.EnterpriseID, bareModel, convKey)
+	if scope == "" {
+		return 0
+	}
+	return c.ExtraStore().EvictScope(scope)
 }
 
 // New 生产默认值。配置连接池减少 TLS 握手。
@@ -863,6 +938,7 @@ func New() *Client {
 		ChatBaseCN:    "https://copilot.tencent.com",
 		BillingBaseCN: "https://www.codebuddy.cn",
 		WebBaseCN:     "https://www.workbuddy.cn",
+		extraStore:    NewExtraFieldsStore(),
 		// GlobalEnabled 默认 **false**：global realm 路由必须由调用方显式开启 ——
 		// cmd/server 按 config global.enabled 注入（启动 + 热重载两处），cmd/trial 因为
 		// 是 global 专属端点也显式开启。默认 false 是**测试卫生**要求：若默认开启，
@@ -1004,6 +1080,38 @@ func pruneOutboundDumps(dir string) {
 
 func (c *Client) prepareBody(body []byte, realm string) []byte {
 	return PrepareBodyOptWithEfforts(body, c.SanitizeFingerprints.Load(), c.effortsSnapshot(realm))
+}
+
+// prepareBodyWithExtra 在 prepareBody 基础上挂 extra_fields 回填钩子（单 pass：
+// 与既有改写共用同一次 Unmarshal/Marshal，见 PrepareBodyOptWithEffortsAndExtra）。
+// inject 为 nil 时与 prepareBody 完全等价。
+func (c *Client) prepareBodyWithExtra(body []byte, realm string, inject func(obj map[string]any)) []byte {
+	return PrepareBodyOptWithEffortsAndExtra(body, c.SanitizeFingerprints.Load(), c.effortsSnapshot(realm), inject)
+}
+
+// AfterToolsStore 返回（惰性初始化的）replyAfterTools 模型学习集合。
+func (c *Client) AfterToolsStore() *AfterToolsModelStore {
+	c.afterToolsOnce.Do(func() {
+		c.afterToolsStore = NewAfterToolsModelStore()
+	})
+	return c.afterToolsStore
+}
+
+// MarkAfterToolsModel 记住某 realm+模型需要 replyAfterTools 桥接（nil 安全）。
+// 只应在"强制桥接重试后上游成功"时调用，避免把偶发失败写进学习集合。
+func (c *Client) MarkAfterToolsModel(a *auth.Auth, model string) {
+	if c == nil || a == nil {
+		return
+	}
+	c.AfterToolsStore().Add(a.Realm(), model)
+}
+
+// SystemFallbackStore 返回（惰性初始化的）动态 11128 降级指纹缓存，进程内单例。
+func (c *Client) SystemFallbackStore() *SystemFallbackStore {
+	c.sysFallbackOnce.Do(func() {
+		c.sysFallbackStore = NewSystemFallbackStore()
+	})
+	return c.sysFallbackStore
 }
 
 // effortsSnapshot 返回指定 realm 的 effort 能力缓存副本；该域无探测 → nil（透传不降级）。
@@ -1155,9 +1263,184 @@ func (c *Client) doJSONOnce(req *http.Request) (json.RawMessage, bool, error) {
 	return env.Data, false, nil
 }
 
+// refreshFlight 一次在途 refresh 的共享结果：done 关闭后 err 可读（close 建立 happens-before）。
+type refreshFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// refresh401Failure 一次失败的 401 按需刷新（短负缓存条目）。
+type refresh401Failure struct {
+	at  time.Time // 失败时刻
+	rt  string    // 失败时所用的 refresh token —— RT 变了就说明凭证被换过，缓存立即失效
+	err error
+}
+
+// refreshAfter401Cooldown 401 按需刷新的负缓存窗口：同一账号同一 RT 在窗口内失败过，
+// 后续并发/连续 401 直接复用该错误，不再打上游。**只**约束 RefreshAfter401，
+// 不约束 RefreshToken（定时保活/临期预刷新必须每次都真刷）。测试可临时缩短。
+var refreshAfter401Cooldown = 30 * time.Second
+
+// refreshKey 单飞/负缓存的账号键：UID 优先（同账号多个 Auth 实例也能合并），
+// UID 为空时回落指针地址（测试/手写凭证常见）。
+func refreshKey(a *auth.Auth) string {
+	if uid := strings.TrimSpace(refreshUID(a)); uid != "" {
+		return "uid:" + uid
+	}
+	return fmt.Sprintf("%p", a)
+}
+
+// refreshUID 加锁读 UID（Auth.UID 虽是明文字段，但与 RefreshToken 的锁内写回同包协作，
+// 统一走 Lock 读取避免与 -race 下的字段读写竞争）。
+func refreshUID(a *auth.Auth) string {
+	if a == nil {
+		return ""
+	}
+	a.Lock()
+	defer a.Unlock()
+	return a.UID
+}
+
+// SessionDeadButUsable 报告「refresh token 已死但 access token 仍在有效期内」：
+// 即 a 非空、AT 非空、且按 NeedsRefresh(0) 判定尚未过期（exp 未知也算不可用）。
+//
+// 这种账号**不该被禁用**：AT 未过期前对话照常可发，只是无法续期 ——
+// 到期后只能重新登录。调用方应 MarkRenewDead 提示运维，而不是 NoteSessionDead 杀号。
+func SessionDeadButUsable(a *auth.Auth) bool {
+	if a == nil {
+		return false
+	}
+	if strings.TrimSpace(a.AccessTokenValue()) == "" {
+		return false
+	}
+	return !a.NeedsRefresh(0)
+}
+
+// IsRefreshable401 报告 err 是否为「值得尝试刷新 token 的 401」：
+// 分类为 *Error 且 Status==401、Kind 不是 ErrSessionDead（12153 已表明会话彻底失效，
+// 刷新不会救回）。覆盖 ErrAuthInvalid（网关点名 invalid_token）与 ErrGatewayAuth
+// （边缘 401 HTML，抖动但重试/刷新常即过）。
+func IsRefreshable401(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	return ue.Status == http.StatusUnauthorized && ue.Kind != ErrSessionDead
+}
+
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
-// 调用方负责 SaveAtomic。采用两段式锁，缩短持锁窗口，网络 I/O 在锁外执行。
-func (c *Client) RefreshToken(a *auth.Auth) error {
+// 调用方负责 SaveAtomic。
+//
+// 同一账号的并发刷新在这里**单飞**：只有第一个调用者真的打 /token/refresh，
+// 同键的其余调用者阻塞等待并共享同一次结果（防 RT 轮换竞态，见 Client.refreshInFlight）。
+func (c *Client) RefreshToken(a *auth.Auth) (err error) {
+	if a == nil {
+		return fmt.Errorf("nil auth")
+	}
+	key := refreshKey(a)
+	c.refreshMu.Lock()
+	if c.refreshInFlight == nil {
+		c.refreshInFlight = make(map[string]*refreshFlight)
+	}
+	if fl, ok := c.refreshInFlight[key]; ok {
+		c.refreshMu.Unlock()
+		<-fl.done // 等首个调用者完成：结果由它写入 fl.err
+		return fl.err
+	}
+	fl := &refreshFlight{done: make(chan struct{})}
+	c.refreshInFlight[key] = fl
+	c.refreshMu.Unlock()
+
+	// 无论成功/失败/panic 都必须注销登记并广播结果：
+	// 漏了这一步，同键等待者会永久挂起（handler 请求卡死、保活任务假死）。
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("refresh panic: %v", r)
+		}
+		fl.err = err
+		c.refreshMu.Lock()
+		delete(c.refreshInFlight, key)
+		c.refreshMu.Unlock()
+		close(fl.done)
+		// 刷新成功 = RT 已被换新（或至少确认可续期）→ 401 负缓存必须撤销。
+		if err == nil {
+			c.refresh401Mu.Lock()
+			delete(c.refresh401Fail, key)
+			c.refresh401Mu.Unlock()
+		}
+	}()
+
+	err = c.refreshTokenOnce(a)
+	return err
+}
+
+// RefreshAfter401 在**上游明确回 401** 后按需刷新一次，具备两处防抖：
+//   - 短负缓存：同一账号同一 RT 在 refreshAfter401Cooldown 内已失败过，直接复用错误
+//     （多路并发请求同时收到 401 时只撞一次 /token/refresh）；
+//   - 落盘去重：成功后 BackfillRealm + SaveAtomic（仅 FilePath 非空），同一代 AT 只写一次。
+//
+// 与 RefreshToken 的区别：后者是无负缓存的「真刷」，供定时保活/临期预刷新使用。
+// 成功刷新会清掉负缓存（并在 RefreshToken 内一并清）。
+func (c *Client) RefreshAfter401(a *auth.Auth) error {
+	if a == nil {
+		return fmt.Errorf("nil auth")
+	}
+	key := refreshKey(a)
+	rt := a.RefreshTokenValue()
+
+	c.refresh401Mu.Lock()
+	if f, ok := c.refresh401Fail[key]; ok && f.rt == rt && time.Since(f.at) < refreshAfter401Cooldown {
+		cached := f.err
+		c.refresh401Mu.Unlock()
+		return cached
+	}
+	c.refresh401Mu.Unlock()
+
+	err := c.RefreshToken(a)
+	if err != nil {
+		c.refresh401Mu.Lock()
+		if c.refresh401Fail == nil {
+			c.refresh401Fail = make(map[string]refresh401Failure)
+		}
+		c.refresh401Fail[key] = refresh401Failure{at: time.Now(), rt: rt, err: err}
+		c.refresh401Mu.Unlock()
+		return err
+	}
+
+	// 成功：清负缓存（RefreshToken 内已清一次，这里防御性再清一遍——直接调用
+	// refreshTokenOnce 的测试路径不会经过上面那段）。
+	c.refresh401Mu.Lock()
+	delete(c.refresh401Fail, key)
+	c.refresh401Mu.Unlock()
+
+	a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
+	if a.FilePath != "" {
+		at := a.AccessTokenValue()
+		c.refresh401Mu.Lock()
+		dup := at != "" && c.refresh401Saved[key] == at
+		c.refresh401Mu.Unlock()
+		if !dup {
+			if serr := a.SaveAtomic(); serr != nil {
+				// 落盘失败不得覆盖"刷新成功"这一事实：内存里的新 AT 仍可用，
+				// 下次启动回落到旧 token 时才需要人工介入，因此只记 WARN。
+				log.Printf("WARN: upstream refresh401 uid=%s: save auth failed: %v",
+					logfmt.UID8(refreshUID(a)), serr)
+			} else {
+				c.refresh401Mu.Lock()
+				if c.refresh401Saved == nil {
+					c.refresh401Saved = make(map[string]string)
+				}
+				c.refresh401Saved[key] = at
+				c.refresh401Mu.Unlock()
+			}
+		}
+	}
+	return nil
+}
+
+// refreshTokenOnce RefreshToken 的实际刷新实现（两段式锁，网络 I/O 在锁外）。
+// 调用方负责单飞去重与 SaveAtomic。
+func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	// 第 1 段（锁内）：读快照
 	a.Lock()
 	rtSnapshot := a.RefreshToken
@@ -1282,8 +1565,97 @@ func (c *Client) ChatStreamContextEx(ctx context.Context, a *auth.Auth, body []b
 	}
 	var cancel context.CancelFunc
 	// global 首次路径 404/405 时换 fallback 路径重试；ensureConsoleSystem 在 prepareBody 后统一套用
-	// 全局脚本：首条消息非 system 时前置兜底 system（防 console 域上游 code 11-128）。
-	prepared := c.prepareBody(body, a.Realm())
+	// 全局脚本：首条消息非 system 时前置兜底 system（防 console 域上游 code 11‑128）。
+	//
+	// extra_fields（思考签名材料）回填：仅当调用方给了会话键且未标记剥离缓存时启用。
+	// 作用域用**实际出站模型**（obj["model"]，prepareBody 已剥前缀/降级）而不是入站名，
+	// 与采集侧（响应帧里的 model）同口径。注入在 prepareBody 同一 pass 内完成。
+	// 出站前单 pass 钩子：组合三件事——
+	//   1. 动态 11128 降级（P1-3：system 指纹 -> commaPaused / systemAsUser，先于签名回填）；
+	//   2. replyAfterTools 桥接（P1-2：11153 自愈，依赖实际出站模型 obj["model"]）；
+	//   3. extra_fields 思考签名回填（P0-3：挂在最终改写后的消息树上）。
+	// 诊断出参先于 prepareBodyWithExtra 全部归零，避免空体/坏 JSON 未进钩子时泄漏陈旧值。
+	extraEnabled := !meta.SkipExtraFields && meta.ExtraConvKey != ""
+	if meta.ExtraInjected != nil {
+		*meta.ExtraInjected = 0
+	}
+	if meta.ReplyAfterToolsApplied != nil {
+		*meta.ReplyAfterToolsApplied = false
+	}
+	if meta.SystemKeyHashOut != nil {
+		*meta.SystemKeyHashOut = ""
+	}
+	if meta.SystemFallbackApplied != nil {
+		*meta.SystemFallbackApplied = FallbackNone
+	}
+	if meta.CommaTouchedSystem != nil {
+		*meta.CommaTouchedSystem = false
+	}
+	if meta.CanCommaPauseOut != nil {
+		*meta.CanCommaPauseOut = false
+	}
+	if meta.CanReplyAfterToolsOut != nil {
+		*meta.CanReplyAfterToolsOut = false
+	}
+	sanitizeOut := c.SanitizeFingerprints.Load()
+	realm := a.Realm()
+	hook := func(obj map[string]any) {
+		if sanitizeOut {
+			sysHash := SystemKeyHash(obj)
+			if meta.SystemKeyHashOut != nil {
+				*meta.SystemKeyHashOut = sysHash
+			}
+			// 探测必须在降级改写之前读：改写后就地生效，再探只会得到 false。
+			if meta.CanCommaPauseOut != nil {
+				*meta.CanCommaPauseOut = CanCommaPauseObj(obj)
+			}
+			mode := meta.ForceSystemFallback
+			if mode == FallbackNone {
+				mode = c.SystemFallbackStore().Mode(realm, sysHash)
+			}
+			switch mode {
+			case FallbackCommaPaused:
+				if changed, touched := CommaPausedOn(obj); changed {
+					if meta.SystemFallbackApplied != nil {
+						*meta.SystemFallbackApplied = FallbackCommaPaused
+					}
+					if meta.CommaTouchedSystem != nil {
+						*meta.CommaTouchedSystem = touched
+					}
+				}
+			case FallbackSystemAsUser:
+				if SystemAsUserOn(obj) {
+					if meta.SystemFallbackApplied != nil {
+						*meta.SystemFallbackApplied = FallbackSystemAsUser
+					}
+					if meta.CommaTouchedSystem != nil {
+						*meta.CommaTouchedSystem = false
+					}
+				}
+			}
+		}
+		model, _ := obj["model"].(string)
+		// 先探测再决定是否桥接：此处已是工具对归并 + system 降级之后、桥接之前，
+		// 与 handler 的 11153 判定同口径（原始入站体的 CanReplyAfterTools 会因
+		// 尾部孤儿 tool 被清理而误判）。
+		if meta.CanReplyAfterToolsOut != nil {
+			*meta.CanReplyAfterToolsOut = CanReplyAfterToolsObj(obj)
+		}
+		if meta.ForceReplyAfterTools || c.AfterToolsStore().Has(realm, model) {
+			applied := ReplyAfterToolsOn(obj)
+			if meta.ReplyAfterToolsApplied != nil {
+				*meta.ReplyAfterToolsApplied = applied
+			}
+		}
+		if extraEnabled {
+			scope := ExtraScope(realm, a.UID, a.EnterpriseID, model, meta.ExtraConvKey)
+			n := c.ExtraStore().InjectIntoObj(obj, scope)
+			if meta.ExtraInjected != nil {
+				*meta.ExtraInjected = n
+			}
+		}
+	}
+	prepared := c.prepareBodyWithExtra(body, realm, hook)
 	// 回填实际出站模型/档位（prepareBody 已剥前缀并按能力表降级 effort）：
 	// 诊断字段，解析失败不影响请求。
 	if meta.OutModel != nil || meta.OutEffort != nil {
@@ -1309,13 +1681,27 @@ func (c *Client) ChatStreamContextEx(ctx context.Context, a *auth.Auth, body []b
 	// 首条 system 兜底对**两个 realm** 都生效：上游 2026-11 起把"首条消息必须是 system"
 	// 纳入渠道校验（11128 first message is not system prompt），CN 不再豁免。
 	prepared = ensureFirstSystem(prepared)
+	// 出站 gzip 只压一次（路径 fallback/握手重试复用同一份 wireBody）。
+	wireBody := prepared
+	gzipped := false
+	if c.GzipChatBody.Load() {
+		if gz, ok := gzipChatBody(prepared); ok {
+			wireBody = gz
+			gzipped = true
+		}
+	}
 	for attempt, path := range c.chatPaths(a) {
 		url := c.chatBase(a) + path
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(prepared))
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(wireBody))
 		if err != nil {
 			return nil, 0, nil, "", err
 		}
 		c.ChatHeaders(req, a, clientIP, meta)
+		if gzipped {
+			req.Header.Set("Content-Encoding", "gzip")
+		} else {
+			req.Header.Del("Content-Encoding")
+		}
 		var reqCtx context.Context
 		reqCtx, cancel = context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)

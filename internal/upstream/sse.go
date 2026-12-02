@@ -45,9 +45,17 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 
 // AggregateContext 读取完整 SSE 流，支持 context 监听客户端中断。
 func AggregateContext(ctx context.Context, r io.Reader) (map[string]any, error) {
+	return AggregateContextOpt(ctx, r)
+}
+
+// AggregateContextOpt 同 AggregateContext，额外支持流式选项（目前用于
+// WithChunkObserver 旁路观测每个非 error 原始 chunk，例如 extra_fields 采集）。
+// 不传选项时与原 AggregateContext 行为完全一致。
+func AggregateContextOpt(ctx context.Context, r io.Reader, opts ...StreamOption) (map[string]any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	opt := applyStreamOptions(opts)
 	br := bufio.NewReaderSize(r, 64*1024)
 
 	// 按 choice.index 分桶聚合：旧实现把所有 choice 的 delta 拼进同一个 content，
@@ -103,6 +111,10 @@ func AggregateContext(ctx context.Context, r io.Reader) (map[string]any, error) 
 				if em, hasErr := chunk["error"]; hasErr && em != nil {
 					b, _ := json.Marshal(em)
 					return nil, fmt.Errorf("upstream error frame: %s", b)
+				}
+				// 旁路观测：非 error 原始 chunk 交回调（不改聚合结果，不参与输出）。
+				if opt != nil && opt.onChunk != nil {
+					opt.onChunk(chunk)
 				}
 				validEvents++
 				if v, ok := chunk["id"].(string); ok && id == "" {
@@ -710,6 +722,7 @@ type StreamOption func(*streamOptions)
 
 type streamOptions struct {
 	onErrorFrame func(payload string)
+	onChunk      func(obj map[string]any)
 	markup       *MarkupRepair
 }
 
@@ -730,6 +743,15 @@ func WithMarkupRepair(r *MarkupRepair) StreamOption {
 // 正在限流的号会被记成健康、粘性还会把会话钉死在它身上。
 func WithErrorFrameObserver(fn func(payload string)) StreamOption {
 	return func(o *streamOptions) { o.onErrorFrame = fn }
+}
+
+// WithChunkObserver 注册「每个非 error 原始 chunk」的旁路观测器（obj 为解析后的
+// 上游原始帧，早于 repairFrame / normalizeFrame，携带上游私有字段如 extra_fields）。
+//
+// 只观测、不改写出站字节：normalizeFrame 白名单保持不变，写给客户端的帧绝不透出
+// extra_fields；未传本选项时热路径零额外开销。
+func WithChunkObserver(fn func(obj map[string]any)) StreamOption {
+	return func(o *streamOptions) { o.onChunk = fn }
 }
 
 func streamContext(ctx context.Context, w http.ResponseWriter, r io.Reader, repeatMeta bool, opts *streamOptions) error {
@@ -910,12 +932,25 @@ func streamContext(ctx context.Context, w http.ResponseWriter, r io.Reader, repe
 					maxToolIdx = m
 				}
 				for _, ch := range repairFrame(obj) {
+					// 旁路观测必须看到**修复后**的帧：正文帧已剥离 DSML 标记，
+					// 合成调用帧带真实下发给客户端的 tool_call id——否则 tap 记下的是
+					// 「含标记原文 + 无 tool_calls」的锚点，与客户端回放的历史对不上，
+					// extra_fields 下一轮永远命不中（D1 断链）。
+					if opts != nil && opts.onChunk != nil {
+						opts.onChunk(ch)
+					}
 					if werr := emitChunk(ch, payload); werr != nil {
 						return 0, werr
 					}
 				}
-			} else if werr := emitChunk(obj, payload); werr != nil {
-				return 0, werr
+			} else {
+				// 未启用修复：原帧即出站帧，进入 emitChunk（normalizeFrame）前观测。
+				if opts != nil && opts.onChunk != nil {
+					opts.onChunk(obj)
+				}
+				if werr := emitChunk(obj, payload); werr != nil {
+					return 0, werr
+				}
 			}
 			valid = 1
 		} else if werr := writeSSE(payload); werr != nil {
@@ -1052,6 +1087,10 @@ readLoop:
 					"index": 0,
 					"delta": map[string]any{"content": tail},
 				}},
+			}
+			// 流尾回吐的正文帧同样是客户端可见输出，必须让旁路观测看到（D1）。
+			if opts != nil && opts.onChunk != nil {
+				opts.onChunk(tailObj)
 			}
 			if werr := emitChunk(tailObj, ""); werr != nil {
 				return werr

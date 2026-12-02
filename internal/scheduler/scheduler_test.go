@@ -353,6 +353,11 @@ func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 		t.Fatalf("precondition: 前 2 次不应禁用: %+v", st)
 	}
 	s.RunKeepaliveNow() // 刷新成功 → 清计数
+	// 刷新成功会写入新 ExpiresAt（AT 有效）；新语义下「RT 死但 AT 未过期」会走不可续期而不计死，
+	// 此处显式让 AT 过期以验证「清计数后从 1 重新计满 3 次 12153 才禁用」。
+	a.Lock()
+	a.ExpiresAt = 1
+	a.Unlock()
 	// 接下来连续 2 次 12153：从新计数重新算，仍不应禁用（历史计数已清）。
 	s.RunKeepaliveNow() // 12153 #1（新计数）
 	s.RunKeepaliveNow() // 12153 #2（新计数）

@@ -20,7 +20,9 @@ func TestMalformedRequestsNeverReachUpstream(t *testing.T) {
 		body     string
 		wantCode string
 	}{
-		{"非法 JSON", `not-json`, "invalid_json"},
+		// 非 JSON 体现在由 json.Valid 前置校验拦下（2026-11-28），码统一为 invalid_request；
+		// invalid_json 只留给"语法合法但类型不匹配"（model 给成数字等）的情形。
+		{"非法 JSON", `not-json`, "invalid_request"},
 		{"空对象", `{}`, "missing_model"},
 		{"缺 messages", `{"model":"glm-5.2"}`, "missing_messages"},
 		{"messages 为 null", `{"model":"glm-5.2","messages":null}`, "missing_messages"},

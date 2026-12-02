@@ -2244,6 +2244,26 @@ function checkinBadge(s) {
   if (st === 'already') return '<span class="ck ok">今日已签到</span>';
   return '<span class="ck bad">签到失败</span>';
 }
+/* 不可续期提示（后端 Status.renew_dead）：refresh token 已死，但 access token 可能仍未过期
+   —— 此刻对话照常可用，到期即断服务且无法自动续期，只能重新 OAuth 登录。
+   视觉沿用卡片既有的 .urgent 块（与 48h 临期同体例），标签用 .tag.bad。 */
+function renewDeadText(s) {
+  const exp = parseAPITime(s && s.access_expires);
+  const left = exp > Date.now() ? Math.round((exp - Date.now()) / 1000) : 0;
+  if (left <= 0) return 'access token 到期即断服务，需重新登录';
+  if (left >= 86400) {
+    const d = Math.floor(left / 86400), h = Math.floor(left % 86400 / 3600);
+    return '约 ' + d + ' 天' + (h > 0 ? h + ' 小时' : '') + '后断服务，需重新登录';
+  }
+  return '约 ' + dur(left) + '后断服务，需重新登录';
+}
+function renewDeadTag(s) {
+  return (s && s.renew_dead) ? '<span class="tag bad" title="refresh token 已失效，无法自动续期">不可续期</span>' : '';
+}
+function renewDeadHint(s) {
+  if (!s || !s.renew_dead) return '';
+  return '<div class="urgent">🔒 ' + esc(renewDeadText(s)) + '</div>';
+}
 function expiryHint(s) {
   const d = s.days_until_expire != null ? Number(s.days_until_expire) : NaN;
   let txt = '', near = false;
@@ -2291,6 +2311,8 @@ function cardHTML(s) {
   const u48box = u48 > 0
     ? '<div class="urgent">🚨 48h 临期 ' + u48 + 'c · 优先清仓</div>'
     : expiryHint(s);
+  const renewTag = renewDeadTag(s);
+  const renewHint = renewDeadHint(s);
   const frozen = s.disabled || s.cooling || cool > 0;
   const pinBtn = s.pinned
     ? '<button class="xs warn" data-a="unpin" data-u="' + esc(uid) + '">取消强制</button>'
@@ -2299,13 +2321,14 @@ function cardHTML(s) {
   return '<div class="acard' + cls + '">' +
     '<div class="top"><div class="ava">' + initial + '</div>' +
       '<div class="who"><div class="nm">' + name + realm + '</div><div class="id">' + esc(short) + '</div></div>' +
-      '<div class="badges">' + tag + tierTag + chunk + pin + '</div></div>' +
+      '<div class="badges">' + tag + renewTag + tierTag + chunk + pin + '</div></div>' +
     '<div class="asset"><span class="n">' + (s.credits == null ? '—' : s.credits) + '</span>' +
       '<span class="u">剩余积分' + (s.credits_total > 0 ? ' / ' + s.credits_total : '') + '</span></div>' +
     '<div class="meta-line"><span>' + ((s.packages || []).length) + ' 个积分包</span>' +
       '<span>累计 ' + total + 'c</span><span>更新 ' + hhmm(s.last_resource_sync) + '</span></div>' +
     '<div class="act">今日 <b>' + today + 'c</b> · ' + formatTokenCount(s.daily_tokens_used) + ' tok · ' + checkinBadge(s) + '</div>' +
     u48box +
+    renewHint +
     rateLimitRowsHtml(s.rate_limited_models, Date.now()) +
     '<div class="sec-title">近期到期<span class="grow"></span>' +
       '<button class="link" data-a="pk" data-u="' + esc(uid) + '">全部积分包 →</button></div>' +
