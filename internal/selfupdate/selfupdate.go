@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,9 @@ var (
 	ErrNoSpace       = errors.New("selfupdate: 磁盘剩余空间不足")
 	ErrNotRunnable   = errors.New("selfupdate: 当前平台不支持派生安装程序")
 	ErrInstallFailed = errors.New("selfupdate: 安装程序立即失败")
+
+	ErrBadELF     = errors.New("selfupdate: 目标文件不是合法的 Linux ELF 可执行文件或架构不匹配")
+	ErrNoArtifact = errors.New("selfupdate: 清单缺少当前平台的更新包")
 )
 
 // NewHTTPClients 返回（直连客户端, 系统代理客户端），供 cmd/server 注入：
@@ -109,6 +113,11 @@ type Options struct {
 	HTTPProxy *http.Client
 	Spawn     func(msiPath, logPath string) (Waiter, error) // 派生安装程序；nil = 平台不支持
 	DiskFree  func(dir string) (int64, error)
+
+	// VerifyBinary 可选：ApplyBinary 下载并完成 SHA256 校验后、替换前执行。
+	// nil 时在 runtime.GOOS=="linux" 下默认调用 VerifyELF(path, runtime.GOARCH)；
+	// 非 Linux 平台为 nil 则不额外校验（保持旧行为）。
+	VerifyBinary func(path string) error
 
 	MinFree   int64         // 额外保留空间（默认 256MB）
 	LockStale time.Duration // 超过该时长的锁视为陈旧（默认 30min）
@@ -451,6 +460,144 @@ func (a *Applier) Apply(ctx context.Context, current, target string, m MSI) (Sta
 	return a.State(), nil
 }
 
+// ApplyBinary 是 Linux 原生二进制的自更新路径：校验 → 下载 → SHA256 →
+// 二进制格式校验 → 同目录原子替换目标可执行文件。
+//
+// 与 Apply（MSI）的区别：不派生安装程序。替换完成后由调用方 ExecSelf 重启自身；
+// 若 ExecSelf 失败，可用返回的 backupPath 调 RollbackBinary 回滚，再 MarkFailed 收尾。
+// 成功返回时 backupPath 为空表示替换前目标文件不存在（首次落地）。
+func (a *Applier) ApplyBinary(ctx context.Context, current, target string, art MSI, targetExe string) (st State, backupPath string, err error) {
+	if !a.busy.CompareAndSwap(false, true) {
+		return a.State(), "", ErrBusy
+	}
+	defer a.busy.Store(false)
+
+	to := strings.TrimSpace(target)
+	if to == "" {
+		to = versionOf(art.Name, art.URL)
+	}
+	st = State{Stage: StageDownload, From: current, To: to, Percent: 0}
+
+	targetExe = strings.TrimSpace(targetExe)
+	if targetExe == "" {
+		err = errors.New("selfupdate: 目标可执行文件路径为空（targetExe）")
+		st.Stage, st.Error = StageFailed, err.Error()
+		a.setState(st)
+		return a.State(), "", err
+	}
+	if verr := validateMSI(art, a.opt.AllowHTTP); verr != nil {
+		st.Stage, st.Error = StageFailed, verr.Error()
+		a.setState(st)
+		return a.State(), "", verr
+	}
+
+	release, lerr := a.acquireLock()
+	if lerr != nil {
+		st.Stage, st.Error = StageFailed, lerr.Error()
+		a.setState(st)
+		return a.State(), "", lerr
+	}
+	// 成功路径保留锁：进程马上 ExecSelf 换代，锁交由新进程启动时的 Reconcile 清理。
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			release()
+		}
+	}()
+
+	// 磁盘空间：新包 + 备份 + 暂存 + 保留余量。
+	if free, derr := a.opt.DiskFree(a.opt.InstallDir); derr == nil {
+		need := art.Size*3 + a.opt.MinFree
+		if free < need {
+			st.Stage, st.Error = StageFailed, fmt.Sprintf("%v：需要 %d MB，可用 %d MB", ErrNoSpace, need>>20, free>>20)
+			a.setState(st)
+			return st, "", ErrNoSpace
+		}
+	}
+
+	a.setState(st)
+
+	// 多源下载：主地址失败/校验不符就换镜像；同一地址允许续传重试（同 Apply）。
+	dlPath := ""
+	var lastErr error
+	clients := []*http.Client{a.opt.HTTP}
+	if a.opt.HTTPProxy != nil {
+		clients = append(clients, a.opt.HTTPProxy)
+	}
+	for _, u := range a.candidateURLs(art.URL) {
+		for attempt := 1; attempt <= a.opt.DownloadAttempts; attempt++ {
+			p, _, derr := a.downloadFrom(ctx, clients[min(attempt-1, len(clients)-1)], u, art, &st)
+			if derr == nil {
+				dlPath = p
+				break
+			}
+			lastErr = derr
+			if errors.Is(derr, ErrChecksum) {
+				break // 内容不对，换下一个源（.part 已删除）
+			}
+			if attempt < a.opt.DownloadAttempts {
+				select {
+				case <-ctx.Done():
+					lastErr = ctx.Err()
+				case <-time.After(400 * time.Millisecond):
+				}
+			}
+		}
+		if dlPath != "" {
+			break
+		}
+	}
+	if dlPath == "" {
+		if lastErr == nil {
+			lastErr = ErrChecksum
+		}
+		st.Stage, st.Error = StageFailed, lastErr.Error()
+		a.setState(st)
+		return a.State(), "", lastErr
+	}
+	st.Stage, st.Percent = StageVerify, 100
+	a.setState(st)
+
+	// 二进制校验：优先调用方注入；Linux 默认按当前架构校验 ELF 头。
+	verify := a.opt.VerifyBinary
+	if verify == nil && runtime.GOOS == "linux" {
+		verify = func(path string) error { return VerifyELF(path, runtime.GOARCH) }
+	}
+	if verify != nil {
+		if verr := verify(dlPath); verr != nil {
+			_ = os.Remove(dlPath)
+			st.Stage, st.Error = StageFailed, verr.Error()
+			a.setState(st)
+			return a.State(), "", verr
+		}
+	}
+
+	backupPath, err = ReplaceBinary(dlPath, targetExe)
+	if err != nil {
+		backupPath = ""
+		st.Stage, st.Error = StageFailed, err.Error()
+		a.setState(st)
+		return a.State(), "", err
+	}
+
+	_ = os.Remove(dlPath) // 下载的临时文件已被替换进目标位置
+	st.Stage, st.MSIPath, st.Percent = StageInstall, targetExe, 100
+	a.setState(st)
+	keepLock = true
+	return a.State(), backupPath, nil
+}
+
+// MarkFailed 把当前状态收尾为 failed（持久化到磁盘）并移除 update.lock。
+// 供调用方在 ExecSelf 失败、已用 RollbackBinary 回滚之后调用：
+// 此时进程还活着，不会再有新进程的 Reconcile 来清锁。
+func (a *Applier) MarkFailed(errMsg string) {
+	st := a.State()
+	st.Stage = StageFailed
+	st.Error = errMsg
+	a.setState(st)
+	_ = os.Remove(a.lockPath())
+}
+
 // downloadFrom 从单个 URL 流式下载到 .update/<name>，边下边算 SHA256。
 // 支持**断点续传**：已有 .part 时发 Range 请求（206 追加、200 从头再来），
 // 失败时保留 .part 供下一次尝试继续 —— 本国网络下 3MB 常常一次下不完。
@@ -562,6 +709,12 @@ func (a *Applier) downloadFrom(ctx context.Context, client *http.Client, urlStr 
 	}
 	if err := os.Rename(part, dst); err != nil {
 		return "", "", err
+	}
+	// 落盘回读二次校验：边下边算的哈希与实际写进磁盘的内容可能不一致
+	// （磁盘写缓存、杀毒/终端安全软件改写等）。替换/派生安装前必须再算一遍。
+	if err := verifyFile(dst, m.SHA256); err != nil {
+		_ = os.Remove(dst)
+		return "", sum, err
 	}
 	return dst, sum, nil
 }

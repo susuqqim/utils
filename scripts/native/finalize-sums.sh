@@ -11,6 +11,8 @@ MSI=$(ls -1 $MSI_GLOB 2>/dev/null | head -1 || true)
 declare -a PAIRS=(
   "$MSI:$(basename "$MSI")"
   "${DIR}/wb2api-windows-amd64.exe:wb2api-core.exe"
+  "${DIR}/wb2api-linux-amd64:wb2api-linux-amd64"
+  "${DIR}/wb2api-linux-arm64:wb2api-linux-arm64"
   "${DIR}/latest.json:latest.json"
   "${DIR}/更新说明.md:RELEASE-NOTES.md"
 )

@@ -27,6 +27,13 @@ config.json
 logs/
 __pycache__/
 
+# Release artifacts (release.ps1 builds into .release-dist/, never into the repo
+# root; anchored so bin/ or cmd/ subdirectories are unaffected)
+/wb2api-core.exe
+/wb2api-linux-amd64
+/wb2api-linux-arm64
+/.release-dist/
+
 # Backups (contains auth tokens)
 backups/
 

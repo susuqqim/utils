@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -40,7 +41,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.11.35-panel"
+const appVersion = "1.11.36-panel"
 
 // restartHidden 为真时（托盘模式），重启子进程用 CREATE_NO_WINDOW 拉起，
 // 避免新控制台闪窗；仅 Windows 生效（见 restart_windows.go）。
@@ -133,7 +134,14 @@ func main() {
 
 	cfgPath := flag.String("config", "config.json", "path to config json")
 	noTray := flag.Bool("no-tray", false, "禁用系统托盘图标（Windows；等价于 config ui.tray=false）")
+	// -version：只打印内嵌版本号并退出。Linux 的 wb2api-update.sh / install.sh 用它
+	// 直接问二进制自己（无 version.txt、服务停机时也能精确得知当前版本）。
+	showVersion := flag.Bool("version", false, "打印版本号并退出")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(appVersion)
+		os.Exit(0)
+	}
 
 	// 启动即把工作目录切到 config 所在目录（路线图 §O）。
 	// 开机自启（Windows HKCU Run / macOS launchd）**不设置工作目录**，而 config 里的
@@ -394,7 +402,18 @@ func main() {
 		httpSrv      *http.Server
 		isRestarting atomic.Bool
 		restartDone  = make(chan struct{})
+
+		// Linux 原生二进制自更新：替换成功后进程要靠 ExecSelf 原地换代，而换代前
+		// 必须 Shutdown 监听。若不在这里拦住 main()，ListenAndServe 一返回
+		// http.ErrServerClosed 且 isRestarting=false ⇒ main 打印 bye 并 exit 0，
+		// 把还没执行 ExecSelf 的 goroutine 直接杀掉，服务彻底停机
+		//（systemd Restart=on-failure 不会拉起 exit 0）。
+		isSelfUpdating     atomic.Bool
+		selfUpdateDone     = make(chan struct{})
+		selfUpdateExitCode atomic.Int32
 	)
+	// selfUpdateOnce 保证 selfUpdateDone 只关闭一次（失败/回滚路径可能被重复经过）。
+	var selfUpdateOnce sync.Once
 
 	// 系统托盘开关（Windows 原生；默认开启，config ui.tray=false 或启动加 -no-tray 可关）。
 	// 提前求值：restartSvc 里要据此决定重启子进程要不要控制台。
@@ -523,6 +542,8 @@ func main() {
 			return saveConfig(raw, *cfgPath, live, p, up, sch)
 		},
 		Restart: restartSvc,
+		// Docker 里升级只能换镜像：面板照样能检查更新，但不能点"立即更新"。
+		DisableSelfUpdate: isDocker(),
 		ApplyUpdate: func(ctx context.Context) (selfupdate.State, error) {
 			if isDocker() {
 				return selfupdate.State{}, selfupdate.ErrNotRunnable
@@ -531,14 +552,68 @@ func main() {
 			if n := inFlightCount(p); n > 0 {
 				return applier.State(), panel.ErrUpdateInFlight
 			}
-			msi, ver, err := panel.FetchForApply(ctx)
+			art, ver, err := panel.FetchForApplyForPlatform(ctx, runtime.GOOS, runtime.GOARCH)
 			if err != nil {
 				return applier.State(), err
 			}
 			if !panel.VersionNewer(ver, appVersion) {
 				return applier.State(), fmt.Errorf("已是最新版本（%s）", appVersion)
 			}
-			st, err := applier.Apply(ctx, appVersion, ver, msi)
+			if runtime.GOOS == "linux" {
+				// Linux 原生二进制：下载校验后原地替换可执行文件，再 ExecSelf 换代。
+				exe, exeErr := os.Executable()
+				if exeErr != nil {
+					return applier.State(), fmt.Errorf("无法定位当前可执行文件: %w", exeErr)
+				}
+				st, backupPath, aerr := applier.ApplyBinary(ctx, appVersion, ver, art, exe)
+				if aerr != nil {
+					return st, aerr
+				}
+				// 二进制已替换：从这一刻起 main() 绝不能再自行退出 —— 必须在
+				// httpSrv.Shutdown 之前同步置位，否则 Shutdown 引发的 ListenAndServe
+				// 返回会让 main 直接 exit 0（P0-1）。
+				isSelfUpdating.Store(true)
+				// 响应写出后再换代：ExecSelf 用 syscall.Exec 原地替换进程镜像，
+				// **保持同一 PID** —— systemd --user Type=simple 和 wb2api-launcher.sh
+				// 记录的 run.pid 都不会失联（换 pid 会让 launcher 以为进程死了）。
+				go gosafe.Do("selfupdate linux exec", func() {
+					// ExecSelf 成功时进程映像被替换，不会走到 defer；只有失败路径
+					// 才关 channel 放行 main() 退出，且绝不 double-close。
+					defer selfUpdateOnce.Do(func() { close(selfUpdateDone) })
+					time.Sleep(800 * time.Millisecond)
+					log.Printf("[selfupdate] Linux 二进制已替换（目标 %s），准备优雅重启并切换新版本", st.To)
+					p.Flush()
+					rec.Stop()
+					if httpSrv != nil {
+						// 先释放监听端口：新镜像马上要 bind 同一个地址。
+						sCtx, c := context.WithTimeout(context.Background(), 3*time.Second)
+						defer c()
+						_ = httpSrv.Shutdown(sCtx)
+					}
+					if err := selfupdate.ExecSelf(exe, os.Args); err != nil {
+						// ExecSelf 只在 execve 失败时返回，此时旧进程还活着：
+						// 回滚二进制 → 标记失败 → 用旧二进制重新拉起，避免服务彻底没了。
+						log.Printf("[selfupdate] 切换新版本失败: %v", err)
+						if backupPath != "" {
+							if rerr := selfupdate.RollbackBinary(backupPath, exe); rerr != nil {
+								log.Printf("[selfupdate] 回滚旧版本失败: %v", rerr)
+							} else {
+								log.Printf("[selfupdate] 已回滚旧版本（备份 %s）", backupPath)
+							}
+						}
+						applier.MarkFailed(fmt.Sprintf("重启新版本失败（已回滚）: %v", err))
+						if rerr := selfupdate.ExecSelf(exe, os.Args); rerr != nil {
+							log.Printf("[selfupdate] 重新拉起旧版本失败: %v", rerr)
+							// 连回滚后的旧版都起不来：必须非 0 退出，让
+							// systemd Restart=on-failure 接管拉起（exit 0 不会被重启）。
+							selfUpdateExitCode.Store(1)
+							_ = shutdownSvc()
+						}
+					}
+				})
+				return st, nil
+			}
+			st, err := applier.Apply(ctx, appVersion, ver, art)
 			if err != nil {
 				return st, err
 			}
@@ -757,6 +832,15 @@ func main() {
 	if isRestarting.Load() {
 		<-restartDone
 		time.Sleep(200 * time.Millisecond)
+	}
+	// 自更新换代中：ListenAndServe 因 httpSrv.Shutdown 返回是**预期**的，
+	// 必须等换代 goroutine 收尾（ExecSelf 成功则根本不会回来；失败路径会关 channel，
+	// 非 0 退出码让 systemd 拉起服务），而不能像普通停机那样直接 exit 0。
+	if isSelfUpdating.Load() {
+		<-selfUpdateDone
+		if code := int(selfUpdateExitCode.Load()); code != 0 {
+			os.Exit(code)
+		}
 	}
 	log.Printf("bye")
 }

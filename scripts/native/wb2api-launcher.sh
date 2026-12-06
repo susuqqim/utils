@@ -13,6 +13,8 @@ dir="$WB2API_HOME"
 [ -n "$dir" ] || dir="$HOME/.workbuddy2api"
 if [ ! -d "$dir" ]; then echo "[错误] 数据目录不存在：$dir（请先运行 install.sh）" >&2; exit 1; fi
 cd "$dir"
+# 绝对化：后面 update 分支要把当前 config 的真实路径交给更新脚本
+dir=$(pwd)
 
 port=$(grep -oE '"listen"[[:space:]]*:[[:space:]]*"[^"]*"' config.json 2>/dev/null | grep -oE '[0-9]+"' | tr -d '"' | tail -1)
 [ -n "$port" ] || port=17963
@@ -56,6 +58,17 @@ case "$cmd" in
     if [ ! -f "$as" ]; then echo "[错误] 找不到 autostart.sh（$as）" >&2; exit 1; fi
     shift
     exec sh "$as" "$@"
+    ;;
+  update|check-update)
+    up="$lib_dir/wb2api-update.sh"
+    if [ ! -f "$up" ]; then echo "[错误] 找不到 wb2api-update.sh（$up），请重新运行 install.sh" >&2; exit 1; fi
+    # 把 launcher 实际定位到的二进制与 config 传给更新脚本（用户后续参数可覆盖）
+    if [ "$cmd" = check-update ]; then
+      shift
+      exec sh "$up" --bin "$lib" --config "$dir/config.json" --check "$@"
+    fi
+    shift
+    exec sh "$up" --bin "$lib" --config "$dir/config.json" "$@"
     ;;
   run|serve) exec "$lib" -config config.json ;;
   *) exec "$lib" -config config.json "$@" ;;

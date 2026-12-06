@@ -104,6 +104,11 @@ fi
 mv "$TMP_BIN" "$LIB_DIR/wb2api"
 if [ "$os" = darwin ]; then xattr -dr com.apple.quarantine "$LIB_DIR/wb2api" 2>/dev/null || true; fi
 
+# ── 版本落盘 ──────────────────────────────────────────────────────────────
+# 自更新（wb2api-update.sh / 面板）靠 version.txt 判断本地版本。直接问二进制自己
+# （-version），拿不到就删掉，避免留下过期值。
+"$LIB_DIR/wb2api" -version > "$LIB_DIR/version.txt" 2>/dev/null || rm -f "$LIB_DIR/version.txt"
+
 # ── 启动器 ────────────────────────────────────────────────────────────────
 if [ -f "$SCRIPT_DIR/wb2api-launcher.sh" ]; then
   cp "$SCRIPT_DIR/wb2api-launcher.sh" "$BIN_DIR/wb2api"
@@ -121,6 +126,14 @@ elif [ -n "$BASE_URL" ]; then
   fetch "$BASE_URL/autostart.sh" "$LIB_DIR/autostart.sh" || true
 fi
 [ -f "$LIB_DIR/autostart.sh" ] && chmod +x "$LIB_DIR/autostart.sh" || true
+
+# ── 自更新脚本（wb2api update / check-update） ────────────────────────────
+if [ -f "$SCRIPT_DIR/wb2api-update.sh" ]; then
+  cp "$SCRIPT_DIR/wb2api-update.sh" "$LIB_DIR/wb2api-update.sh"
+elif [ -n "$BASE_URL" ]; then
+  fetch "$BASE_URL/wb2api-update.sh" "$LIB_DIR/wb2api-update.sh" || true
+fi
+[ -f "$LIB_DIR/wb2api-update.sh" ] && chmod +x "$LIB_DIR/wb2api-update.sh" || true
 
 # ── config 模板 ───────────────────────────────────────────────────────────
 if [ ! -f "$DATA_DIR/config.json" ]; then

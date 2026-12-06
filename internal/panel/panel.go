@@ -83,6 +83,11 @@ type Config struct {
 	// 注意：成功返回后调用方必须让本进程退出（由 MSI 的 CaStartApp 拉起新版本）。
 	ApplyUpdate func(ctx context.Context) (selfupdate.State, error)
 
+	// DisableSelfUpdate 为真时（例如 Docker 容器）面板更新检查报告 can_apply=false。
+	// Docker 里换二进制无从谈起（镜像重建才是升级路径），提前告知面板能省掉一次
+	// 注定失败的"立即更新"点击。
+	DisableSelfUpdate bool
+
 	// UpdateProgress 返回最近一次更新状态（进程内；重启后由 Reconcile 补齐）。
 	UpdateProgress func() selfupdate.State
 

@@ -3,3 +3,6 @@
 *.js text eol=lf
 *.json text eol=lf
 *.py text eol=lf
+# sh 脚本必须 LF：CRLF 的 #!/usr/bin/env sh 在 Linux/WSL 上会 "bad interpreter: ^M"。
+# build-native.sh 会把这些脚本原样打进发布包，检出侧不能被 autocrlf 改成 CRLF。
+*.sh text eol=lf

@@ -59,6 +59,8 @@ if crlf != d:
     open(p, 'wb').write(crlf)
 PYEOF_INNER
 cp "$NATIVE_SRC/autostart.sh"         "$OUT/autostart.sh"
+# Linux CLI 自更新脚本（wb2api update / check-update 依赖它）
+cp "$SRC/scripts/update/wb2api-update.sh" "$OUT/wb2api-update.sh"
 cp "$NATIVE_SRC/README-quickstart.md" "$OUT/README-quickstart.md"
 cp "$NATIVE_SRC/使用指南.html"      "$OUT/使用指南.html"
 cp "$SRC/internal/tray/icon.ico"      "$OUT/wb2api.ico"
@@ -67,7 +69,7 @@ cp "$SRC/internal/tray/icon.ico"      "$OUT/wb2api.ico"
 DOC="$(ls -1t "$REPO_ROOT/工作区文档/"离线包更新说明-*.md 2>/dev/null | head -1)"
 [ -n "$DOC" ] && cp "$DOC" "$OUT/更新说明.md" && echo "==> 附更新说明: $DOC"
 cp "$SRC/config.example.json"         "$OUT/config.example.json"
-chmod +x "$OUT/install.sh" "$OUT/wb2api-launcher.sh"
+chmod +x "$OUT/install.sh" "$OUT/wb2api-launcher.sh" "$OUT/wb2api-update.sh"
 
 ( cd "$OUT" && sha256sum wb2api-* > SHA256SUMS )
 

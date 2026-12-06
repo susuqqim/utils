@@ -17,6 +17,10 @@ Exit codes:
   1 = CDN reachable but still stale
   2 = CDN unreachable from this host (cannot verify; not a release failure)
 
+When the local manifest carries a "binaries" map (windows/amd64, linux/amd64,
+linux/arm64), freshness additionally requires every per-platform sha256 to match,
+so a cached copy that is merely half-updated cannot pass.
+
 ASCII only (PS 5.1 compatible; no BOM needed).
 #>
 param(
@@ -51,11 +55,25 @@ function Say($m) { if (-not $Quiet) { Write-Host $m } }
 function Fail($m) { Write-Host ('ERROR: ' + $m) -ForegroundColor Red; exit 1 }
 
 if (-not (Test-Path $Manifest)) { Fail ('manifest not found: ' + $Manifest) }
-$m = Get-Content $Manifest -Raw | ConvertFrom-Json
+# Explicit UTF-8: PS 5.1 Get-Content treats BOM-less UTF-8 as ANSI (Chinese notes garble).
+$m = [System.IO.File]::ReadAllText((Resolve-Path $Manifest).Path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 $wantVersion = [string]$m.version
 $wantSha = ([string]$m.sha256).ToLower()
 if (-not $wantVersion -or -not $wantSha) { Fail 'manifest missing version/sha256' }
 Say ('expect: version=' + $wantVersion + ' sha256=' + $wantSha.Substring(0, [Math]::Min(16, $wantSha.Length)) + '..')
+
+# Per-platform expectations (new manifests). A half-fresh CDN copy -- new version
+# but old/absent binaries -- would otherwise pass the version+sha check and hand
+# Linux users a stale or missing asset.
+$wantBins = [ordered]@{}
+if ($null -ne $m.binaries) {
+  foreach ($p in $m.binaries.PSObject.Properties) {
+    $wantBins[[string]$p.Name] = ([string]$p.Value.sha256).ToLower()
+  }
+}
+foreach ($k in $wantBins.Keys) {
+  if ($wantBins[$k]) { Say ('expect binaries[' + $k + '] sha256=' + $wantBins[$k].Substring(0, [Math]::Min(16, $wantBins[$k].Length)) + '..') }
+}
 
 if (-not $CdnUrl)   { $CdnUrl   = 'https://cdn.jsdelivr.net/gh/' + $Owner + '/' + $Repo + '@' + $Ref + '/latest.json' }
 if (-not $RawUrl)   { $RawUrl   = 'https://raw.githubusercontent.com/' + $Owner + '/' + $Repo + '/' + $Ref + '/latest.json' }
@@ -92,7 +110,36 @@ function Matches($doc) {
   if ($null -eq $doc) { return $false }
   $v = [string]$doc.version
   $s = ([string]$doc.sha256).ToLower()
-  return ($v -eq $wantVersion) -and ($s -eq $wantSha)
+  if (-not (($v -eq $wantVersion) -and ($s -eq $wantSha))) { return $false }
+  # Local manifest describes per-platform artifacts (binaries map) -> the served
+  # copy must agree on every one of them, not just the top-level exe hash.
+  foreach ($k in $wantBins.Keys) {
+    $want = $wantBins[$k]
+    if (-not $want) { continue }
+    if ($null -eq $doc.binaries) { return $false }
+    $prop = $doc.binaries.PSObject.Properties[$k]
+    if (-not $prop) { return $false }
+    $got = ([string]$prop.Value.sha256).ToLower()
+    if ($got -ne $want) { return $false }
+  }
+  return $true
+}
+
+# Explain why a fetched document did not match (for the retry log).
+function Describe($doc) {
+  if ($null -eq $doc) { return '<fetch failed>' }
+  $v = [string]$doc.version
+  $s = ([string]$doc.sha256).ToLower()
+  $txt = $v + '/' + $s.Substring(0, [Math]::Min(12, $s.Length))
+  foreach ($k in $wantBins.Keys) {
+    $want = $wantBins[$k]
+    if (-not $want) { continue }
+    if ($null -eq $doc.binaries) { return ($txt + ' (no binaries)') }
+    $prop = $doc.binaries.PSObject.Properties[$k]
+    if (-not $prop) { return ($txt + ' (binaries missing ' + $k + ')') }
+    if (([string]$prop.Value.sha256).ToLower() -ne $want) { return ($txt + ' (binaries[' + $k + '] stale)') }
+  }
+  return $txt
 }
 
 if (-not $VerifyOnly) {
@@ -120,7 +167,7 @@ for ($i = 1; $i -le $MaxAttempts; $i++) {
     $ok = $true
     break
   }
-  $got = if ($null -eq $cdn) { '<fetch failed>' } else { ([string]$cdn.version + '/' + ([string]$cdn.sha256).Substring(0, [Math]::Min(12, ([string]$cdn.sha256).Length))) }
+  $got = Describe $cdn
   Say ('  cdn still stale (' + $i + '/' + $MaxAttempts + '): ' + $got)
   if ($i -lt $MaxAttempts) { Start-Sleep -Seconds $DelaySeconds }
 }

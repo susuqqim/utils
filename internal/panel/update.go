@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -101,6 +102,9 @@ type updateManifest struct {
 	URLs    []string `json:"urls"`
 	// MSI 自更新段（2026-10-22 新增）：缺省时退化为"只提示 + 给下载链接"。
 	MSI *selfupdate.MSI `json:"msi,omitempty"`
+	// Binaries 各平台原生更新包（2026-11 新增）：键为 "goos/goarch"（如 linux/amd64）。
+	// Windows 仍走 msi 段；Linux 原生二进制自更新从这里取下载地址与校验值。
+	Binaries map[string]selfupdate.MSI `json:"binaries,omitempty"`
 	// Notes 更新内容（可选）：发版时可直接写进 latest.json，省一次请求；
 	// 缺省时面板会回退去拉同 Release 的 RELEASE-NOTES.md。
 	Notes string `json:"notes,omitempty"`
@@ -445,7 +449,8 @@ func gatherManifest(ctx context.Context, sources []string, client *http.Client, 
 //
 // 同版本时的次序：
 //  1. 有 notes 的优于没有（新版清单才带发版说明）；
-//  2. 再看 generated（RFC3339，字符串序即时间序）。
+//  2. 再看 generated（RFC3339，字符串序即时间序）；
+//  3. 最后看 Binaries：都相同则优先保留带平台包的那份（Linux 才能一键更新）。
 func betterManifest(cand, cur updateManifest) bool {
 	if c := compareVersion(cand.Version, cur.Version); c != 0 {
 		return c > 0
@@ -453,7 +458,13 @@ func betterManifest(cand, cur updateManifest) bool {
 	if (cand.Notes != "") != (cur.Notes != "") {
 		return cand.Notes != ""
 	}
-	return cand.Generated > cur.Generated
+	if cand.Generated != cur.Generated {
+		return cand.Generated > cur.Generated
+	}
+	if (len(cand.Binaries) > 0) != (len(cur.Binaries) > 0) {
+		return len(cand.Binaries) > 0
+	}
+	return false
 }
 
 // fetchOneManifest 拉单个源并解析；空 version 视为失败。
@@ -481,6 +492,68 @@ func fetchOneManifest(ctx context.Context, client *http.Client, u string) (updat
 	return m, nil
 }
 
+// firstURL 取清单里第一个下载地址（空切片返回空串）。
+func firstURL(urls []string) string {
+	if len(urls) > 0 {
+		return urls[0]
+	}
+	return ""
+}
+
+// artifactValid 判定平台包条目是否可用于下载+校验。
+//
+// 必须与 selfupdate.validateMSI 的必填项保持一致（url/sha256/name）：这里只放行
+// URL+SHA256 会把缺 name 的条目判成"可更新"，下载阶段又因 ErrBadMSI 失败
+// （P2-4：检查页说有更新、点了却报错）。
+func artifactValid(b selfupdate.MSI) bool {
+	return strings.TrimSpace(b.Name) != "" &&
+		strings.TrimSpace(b.URL) != "" &&
+		strings.TrimSpace(b.SHA256) != ""
+}
+
+// selectPlatformArtifact 按目标平台挑选更新包：
+//
+//   - windows：保持既有行为 —— 地址优先顶层 urls[0]（空时回退 binaries["windows/goarch"]），
+//     sha/size 优先顶层字段；只有清单带 msi 段才可以"一键更新"。
+//   - linux：优先 binaries["linux/goarch"]（原生二进制自更新）；清单不含该平台项时
+//     退回顶层字段（兼容旧清单与旧测试），只是 canApply=false。
+//   - 其他平台：能读到 binaries 就透出其地址，但一律 canApply=false（没有自更新实现）。
+//
+// art 只在"确实可执行自更新"时非 nil：Windows 是 msi 段，Linux 是平台包副本。
+func selectPlatformArtifact(m updateManifest, goos, goarch string) (art *selfupdate.MSI, urlStr, sha string, size int64, canApply bool) {
+	switch goos {
+	case "windows":
+		b, ok := m.Binaries["windows/"+goarch]
+		urlStr, sha, size = firstURL(m.URLs), m.SHA256, m.Size
+		if ok {
+			if urlStr == "" {
+				urlStr = b.URL
+			}
+			if sha == "" {
+				sha = b.SHA256
+			}
+			if size == 0 {
+				size = b.Size
+			}
+		}
+		if m.MSI != nil {
+			art = m.MSI
+		}
+		return art, urlStr, sha, size, m.MSI != nil
+	case "linux":
+		if b, ok := m.Binaries["linux/"+goarch]; ok && artifactValid(b) {
+			cp := b
+			return &cp, cp.URL, cp.SHA256, cp.Size, true
+		}
+		return nil, firstURL(m.URLs), m.SHA256, m.Size, false
+	default:
+		if b, ok := m.Binaries[goos+"/"+goarch]; ok && artifactValid(b) {
+			return nil, b.URL, b.SHA256, b.Size, false
+		}
+		return nil, firstURL(m.URLs), m.SHA256, m.Size, false
+	}
+}
+
 // fillUpdateNotes 填充更新内容：优先用清单里的 notes，否则回退拉同 Release 的说明资产。
 // 说明读取失败不影响检查结果（空串 = 面板不显示该区块）。
 func fillUpdateNotes(ctx context.Context, res *updateCheckResult, m updateManifest) {
@@ -490,6 +563,11 @@ func fillUpdateNotes(ctx context.Context, res *updateCheckResult, m updateManife
 	}
 	noteURL := releaseNotesURL(m.URLs)
 	if noteURL == "" {
+		// 平台包清单（Linux 原生二进制）的 urls 可能为空：用实际选中的下载地址
+		// 推导同目录的说明资产（.../wb2api-linux-amd64 -> .../RELEASE-NOTES.md）。
+		noteURL = releaseNotesURLFromArtifact(res.URL)
+	}
+	if noteURL == "" {
 		return
 	}
 	if res.Notes = fetchReleaseNotes(ctx, updateDirectClient, noteURL); res.Notes != "" {
@@ -498,60 +576,97 @@ func fillUpdateNotes(ctx context.Context, res *updateCheckResult, m updateManife
 	res.Notes = fetchReleaseNotes(ctx, updateProxyClient, noteURL)
 }
 
+// releaseNotesURLFromArtifact 把某下载地址最后一个 / 后的文件名替换为说明资产名。
+func releaseNotesURLFromArtifact(u string) string {
+	if u == "" {
+		return ""
+	}
+	if i := strings.LastIndexByte(u, '/'); i >= 0 && i < len(u)-1 {
+		return u[:i+1] + releaseNotesAsset
+	}
+	return ""
+}
+
 // CheckUpdateFor 供非面板入口（托盘启动自检）使用：不依赖 Panel 实例。
 func CheckUpdateFor(ctx context.Context, current string, force bool) updateCheckResult {
-	updateCacheMu.Lock()
-	// B9：缓存必须绑定 current 版本。旧实现只看时间窗 ⇒ 刚更新完的 5 分钟内，
-	// 面板仍用旧 current 的结果显示"可更新"（用户看到提示却已经是最新）。
-	if !force && time.Since(updateCacheAt) < 5*time.Minute &&
-		updateCache.CheckedAt != "" && updateCache.Current == current {
-		cached := updateCache
+	return CheckUpdateForPlatform(ctx, current, force, runtime.GOOS, runtime.GOARCH)
+}
+
+// CheckUpdateForPlatform 是带平台参数的更新检查：按 goos/goarch 选择更新包，
+// 让跨平台用例可以在任意宿主上验证 Linux/Windows 的判定结果。
+//
+// 包级缓存只对**本机平台**读写：其它平台的结果若写进同一份缓存，会与本机检查
+// 互相污染（同一进程里测三个平台时，谁后跑谁拿到别人的结论）。
+func CheckUpdateForPlatform(ctx context.Context, current string, force bool, goos, goarch string) updateCheckResult {
+	useCache := goos == runtime.GOOS && goarch == runtime.GOARCH
+	if useCache {
+		updateCacheMu.Lock()
+		// B9：缓存必须绑定 current 版本。旧实现只看时间窗 ⇒ 刚更新完的 5 分钟内，
+		// 面板仍用旧 current 的结果显示"可更新"（用户看到提示却已经是最新）。
+		if !force && time.Since(updateCacheAt) < 5*time.Minute &&
+			updateCache.CheckedAt != "" && updateCache.Current == current {
+			cached := updateCache
+			updateCacheMu.Unlock()
+			return cached
+		}
 		updateCacheMu.Unlock()
-		return cached
 	}
-	updateCacheMu.Unlock()
 
 	res := updateCheckResult{Current: current, CheckedAt: time.Now().Format(time.RFC3339), Channel: CurrentChannel()}
 	m, src, err := fetchUpdateManifest(ctx)
 	if err != nil {
-		// 失败兜底：有上一次成功结果就用它（标注 stale），避免面板"检查失败"一片空白。
-		updateCacheMu.Lock()
-		last := updateLastGood
-		updateCacheMu.Unlock()
 		res.Error = err.Error()
-		if last.Latest != "" {
-			res.Latest, res.SHA256, res.Size, res.URL = last.Latest, last.SHA256, last.Size, last.URL
-			res.MSI, res.Source, res.Stale = last.MSI, last.Source, true
-			res.Notes = last.Notes
-			res.Available = versionNewer(res.Latest, current)
-			res.CanApply = res.MSI != nil
-			res.Error = "检查失败，显示上次成功（" + updateLastGoodAt.Format("01-02 15:04") + "）：" + err.Error()
+		// 失败兜底：有上一次成功结果就用它（标注 stale），避免面板"检查失败"一片空白。
+		// 只对本机平台生效 —— 非本机平台读到的是别的平台的结论。
+		if useCache {
+			updateCacheMu.Lock()
+			last := updateLastGood
+			updateCacheMu.Unlock()
+			if last.Latest != "" {
+				res.Latest, res.SHA256, res.Size, res.URL = last.Latest, last.SHA256, last.Size, last.URL
+				res.MSI, res.Source, res.Stale = last.MSI, last.Source, true
+				res.Notes = last.Notes
+				res.Available = versionNewer(res.Latest, current)
+				// 必须继承上次的 CanApply：Linux 没有 msi 段，硬编码 res.MSI != nil
+				// 会让离线兜底把"可一键更新"降级成"只能手动下载"。
+				res.CanApply = last.CanApply
+				res.Error = "检查失败，显示上次成功（" + updateLastGoodAt.Format("01-02 15:04") + "）：" + err.Error()
+			}
 		}
 	} else {
+		art, urlStr, sha, size, canApply := selectPlatformArtifact(m, goos, goarch)
 		res.Latest = m.Version
-		res.SHA256 = m.SHA256
-		res.Size = m.Size
+		res.SHA256, res.Size, res.URL = sha, size, urlStr
 		res.Available = versionNewer(m.Version, current)
-		if len(m.URLs) > 0 {
-			res.URL = m.URLs[0]
+		// Windows 保持 res.msi 透出（面板据此显示"一键更新"）；其它平台没有 msi 段。
+		if goos == "windows" {
+			res.MSI = art
 		}
-		res.MSI = m.MSI
-		res.CanApply = m.MSI != nil
+		res.CanApply = canApply
 		res.Source = src
 		fillUpdateNotes(ctx, &res, m)
+		if useCache {
+			updateCacheMu.Lock()
+			updateLastGood, updateLastGoodAt = res, time.Now()
+			updateCacheMu.Unlock()
+		}
+	}
+	if useCache {
 		updateCacheMu.Lock()
-		updateLastGood, updateLastGoodAt = res, time.Now()
+		updateCache, updateCacheAt = res, time.Now()
 		updateCacheMu.Unlock()
 	}
-	updateCacheMu.Lock()
-	updateCache, updateCacheAt = res, time.Now()
-	updateCacheMu.Unlock()
 	return res
 }
 
 // CheckUpdate 是面板实例的入口（用其 Version 作为当前版本）。
 func (p *Panel) CheckUpdate(ctx context.Context, force bool) updateCheckResult {
-	return CheckUpdateFor(ctx, p.cfg.Version, force)
+	res := CheckUpdateFor(ctx, p.cfg.Version, force)
+	if p.cfg.DisableSelfUpdate {
+		// Docker 等形态：能检查、能提示、能给下载地址，但点"立即更新"必然失败。
+		res.CanApply = false
+	}
+	return res
 }
 
 // handleUpdateCheck：GET /panel/api/update/check[?force=1]
@@ -571,14 +686,34 @@ var ErrUpdateInFlight = errors.New("有请求正在处理中，请稍后再更�
 // FetchForApply 为"立即更新"**强制**拉一次最新清单（不走 5 分钟缓存），
 // 返回 msi 段与目标版本 —— 避免用户点了更新却拿到缓存里的旧包地址。
 func FetchForApply(ctx context.Context) (selfupdate.MSI, string, error) {
+	return FetchForApplyForPlatform(ctx, runtime.GOOS, runtime.GOARCH)
+}
+
+// FetchForApplyForPlatform 按目标平台取更新包：
+//
+//   - windows：取 msi 段（缺省 = ErrNoMSI，保持既有语义）。
+//   - linux：取 binaries["linux/goarch"]（缺失/字段不全 = ErrNoArtifact）。
+//   - 其他平台：ErrNotRunnable（没有自更新实现）。
+func FetchForApplyForPlatform(ctx context.Context, goos, goarch string) (selfupdate.MSI, string, error) {
 	m, _, err := fetchUpdateManifest(ctx)
 	if err != nil {
 		return selfupdate.MSI{}, "", err
 	}
-	if m.MSI == nil {
-		return selfupdate.MSI{}, m.Version, selfupdate.ErrNoMSI
+	switch goos {
+	case "windows":
+		if m.MSI == nil {
+			return selfupdate.MSI{}, m.Version, selfupdate.ErrNoMSI
+		}
+		return *m.MSI, m.Version, nil
+	case "linux":
+		b, ok := m.Binaries["linux/"+goarch]
+		if !ok || !artifactValid(b) {
+			return selfupdate.MSI{}, m.Version, selfupdate.ErrNoArtifact
+		}
+		return b, m.Version, nil
+	default:
+		return selfupdate.MSI{}, m.Version, selfupdate.ErrNotRunnable
 	}
-	return *m.MSI, m.Version, nil
 }
 
 // handleUpdateProgress：GET /panel/api/update/progress
@@ -592,13 +727,14 @@ func (p *Panel) handleUpdateProgress(w http.ResponseWriter, r *http.Request) {
 
 // handleUpdateApply：POST /panel/api/update/apply
 //
-// 语义：成功即代表**已派生 msiexec**，网关随后退出，由 MSI 的 CaStartApp 拉起新版；
-// 面板此时会断连，重连后读 /update/progress 续显（状态已落盘）。
+// 语义：成功即代表**已派生安装程序**（Windows：msiexec；Linux：原地替换 + ExecSelf），
+// 网关随后退出/换代，由新版本接管；面板此时会断连，重连后读 /update/progress 续显
+// （状态已落盘）。
 func (p *Panel) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.ApplyUpdate == nil {
+		const msg = "当前形态不支持程序内自更新（Docker 请拉新镜像；仅支持 Windows MSI 与 Linux 原生二进制）"
 		writeJSON(w, http.StatusNotImplemented, map[string]any{
-			"code": "not_applicable", "error": "当前形态不支持程序内自更新（Docker 请拉新镜像；非 Windows 平台不支持 MSI）",
-			"message": "当前形态不支持程序内自更新（Docker 请拉新镜像；非 Windows 平台不支持 MSI）",
+			"code": "not_applicable", "error": msg, "message": msg,
 		})
 		return
 	}
@@ -610,8 +746,13 @@ func (p *Panel) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, selfupdate.ErrBusy), errors.Is(err, ErrUpdateInFlight):
 			code, raw = http.StatusConflict, "update_busy"
-		case errors.Is(err, selfupdate.ErrNoMSI), errors.Is(err, selfupdate.ErrNotRunnable):
+		case errors.Is(err, selfupdate.ErrNoMSI), errors.Is(err, selfupdate.ErrNoArtifact),
+			errors.Is(err, selfupdate.ErrNotRunnable):
+			// ErrNoArtifact：Linux 清单里没有本机平台的包 —— 与"该形态不支持"同义。
 			code, raw = http.StatusNotImplemented, "not_applicable"
+		case errors.Is(err, selfupdate.ErrBadELF):
+			// 下载物不是本架构的 ELF（错误页/别架构二进制）：清单/资产有问题。
+			code, raw = http.StatusBadGateway, "bad_manifest"
 		case errors.Is(err, selfupdate.ErrScheme), errors.Is(err, selfupdate.ErrBadMSI):
 			code, raw = http.StatusBadGateway, "bad_manifest"
 		}

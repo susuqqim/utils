@@ -1,16 +1,36 @@
 {
-  "version": "1.11.35",
-  "sha256": "ee81ada04a8bfa1763fc1a03b688a679359a1e6a049ee946b5547ca002f7e1ff",
-  "size": 12352000,
+  "version": "1.11.36",
+  "sha256": "0559fac78619babb8f92045594c32dc346dc304a0f54bf7798e7280b107be65e",
+  "size": 12362752,
   "urls": [
-    "https://github.com/susuqqim/utils/releases/download/v1.11.35/wb2api-core.exe"
+    "https://github.com/susuqqim/utils/releases/download/v1.11.36/wb2api-core.exe"
   ],
-  "generated": "2026-12-06T20:46:35",
-  "notes": "# WorkBuddy2API 更新说明（1.11.35）\n\n二进制内报版本：**1.11.35-panel**（构建戳 017ab95）。\n\n## 修复与优化\n\n### 1. 稳定 `X-Conversation-ID` 派生，修复多副本集群 KV-Cache 缓存命中率下降\n- 标准 OpenAI 兼容客户端（如 ZCode、DeepSeek Harness 等）在未显式携带 `conversation_id` / `session_id` 或 `X-Conversation-ID` 请求头时，此前会落回每轮随机 `NewMessageID()`，导致同一会话的不同轮次在上游多副本推理集群（如 `deepseek-v4.1-flash`）中被打散到不同副本、出现锯齿状掉缓存；\n- 现改为在 `sessKey` 为空时由粘性会话键 `stickyKey`（入站 `X-Session-ID` 或首条 `user` 消息指纹）派生确定性 32 位小写 hex（`sha256(\"wb2a:conv:\" + stickyKey)[:16]`），跨轮且跨网关重启恒定，实测连续 16 轮对话热轮命中率稳定在 **98.2%**（锯齿跌落归零）。\n- 补齐单元测试 `TestStableConvID` 与端到端回归测试 `TestChatFingerprintStableConversationID`。\n\n## 升级\n\n面板「立即更新」，或 `msiexec /i workbuddy2api-1.11.35-x64.msi /passive`。\n",
+  "generated": "2026-12-06T16:31:42.0421618Z",
+  "notes": "# WorkBuddy2API 更新说明（1.11.36）\n\n二进制内报版本：**1.11.36-panel**（构建戳 2f852fb）。\n\n## 新增特性\n\n### 1. 正式发布 Linux 静态二进制（`linux/amd64` / `linux/arm64`）与全产物校验\n- Release 资产现已同步提供 `wb2api-linux-amd64` 与 `wb2api-linux-arm64`（`CGO_ENABLED=0` 纯静态编译，无 libc 依赖）；\n- `latest.json` 新增 `binaries` 多平台索引（保留全部既有顶层字段与 `msi` 段，100% 向后兼容旧版 Windows 客户端），`SHA256SUMS` 同步覆盖 Windows、MSI 与 Linux 双架构产物并内置发布前魔数/架构/哈希全量自检；\n- `purge-cdn.ps1` 同步校验 `binaries` 各平台哈希，防止 CDN 返回过期或残缺清单。\n\n### 2. Linux 原生程序内一键自更新与安全回滚\n- 面板支持按运行平台自动识别对应下载源与校验值（Docker 容器自动禁用 `can_apply`），Linux 原生部署可直接点击面板「立即更新」；\n- 新增 `internal/selfupdate` 原生二进制更新引擎：流式下载 + 断点续传 + 多镜像回退 → 落盘二次 SHA256 复验 → ELF 魔数/`e_type`/`e_machine` 架构校验 → `.bak` 原子备份与同目录原子替换 → 优雅释放监听端口后通过 `syscall.Exec` **同 PID 原地换代**（完整兼容 `systemd --user Type=simple` 与 `run.pid`），换代失败自动回滚旧版并重新拉起；\n- 二进制新增 `-version` 参数，无需配置或启动服务即可查询内嵌版本号。\n\n### 3. Linux CLI 自更新脚本与启动器集成\n- 新增 POSIX 兼容脚本 `scripts/update/wb2api-update.sh`，并集成到 `wb2api update` / `wb2api check-update` 启动器子命令与 `install.sh`；\n- 与面板自更新共享 `$WB2API_HOME/update.lock` 排他锁，支持多源拉取、`--base-url` 严格覆盖、强制 SHA256 + ELF 架构校验、`/healthz`（200/503 进程存活判据）验证与失败自动回滚。\n\n## 升级方式\n\n- **Windows**：面板「立即更新」，或 `msiexec /i workbuddy2api-1.11.36-x64.msi /passive`。\n- **Linux（原生）**：面板「立即更新」，或执行 `wb2api update`（也可直接下载 `wb2api-linux-amd64` / `wb2api-linux-arm64` 并用 `SHA256SUMS` 校验）。\n",
   "msi": {
-    "name": "workbuddy2api-1.11.35-x64.msi",
-    "url": "https://github.com/susuqqim/utils/releases/download/v1.11.35/workbuddy2api-1.11.35-x64.msi",
-    "sha256": "76044fd60c0a2d303ba1f74e37e2cf0ab092729cc295f5dc87843f06f6646e8f",
-    "size": 4382720
+    "name": "workbuddy2api-1.11.36-x64.msi",
+    "url": "https://github.com/susuqqim/utils/releases/download/v1.11.36/workbuddy2api-1.11.36-x64.msi",
+    "sha256": "f2663e1da658bdaf12ca0a04ac06e65069bc5a01bb2762654a7fc822cc7cc3cf",
+    "size": 4390912
+  },
+  "binaries": {
+    "windows/amd64": {
+      "name": "wb2api-core.exe",
+      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.36/wb2api-core.exe",
+      "sha256": "0559fac78619babb8f92045594c32dc346dc304a0f54bf7798e7280b107be65e",
+      "size": 12362752
+    },
+    "linux/amd64": {
+      "name": "wb2api-linux-amd64",
+      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.36/wb2api-linux-amd64",
+      "sha256": "d8e7a8cc0f1d4eed90882218fa64b9a5e43528c027baa535917bea95d54a3e73",
+      "size": 10850464
+    },
+    "linux/arm64": {
+      "name": "wb2api-linux-arm64",
+      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.36/wb2api-linux-arm64",
+      "sha256": "67fe5c8494b6335a8608e24b6c466dcf1de4b5206845f543a57e2b16576f41c5",
+      "size": 10158240
+    }
   }
 }
