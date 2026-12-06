@@ -4,6 +4,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -886,6 +888,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//     无 user 消息时退化成本请求级 NewMessageID——轮转内捕获一次即共享；
 	//   - messageID 在 ChatHeaders 内每条消息生成（消息级独立，无需外部可见）。
 	convID := resolveCacheConvID(body, r.Header, sessKey)
+	if convID == "" && stickyKey != "" {
+		// 标准 OpenAI 客户端（如 ZCode / DSH）不带 conversation_id / X-Conversation-ID 时，
+		// 必须回退到稳定的会话指纹派生 32 位 hex，否则 headers.go 会每轮随机生成新 UUID，
+		// 导致上游多副本推理集群（如 deepseek-v4.1-flash）按 X-Conversation-ID 路由亲和失效、
+		// 出现锯齿状 KV-Cache 漂移。
+		convID = stableConvID(stickyKey)
+	}
 	chatMeta := upstream.ChatMeta{ConversationID: convID}
 	// 记录实际出站模型/档位（诊断）：ModelEff 由 bareModel 决定，档位需上游准备后回填。
 	var effortOut, modelOut string
@@ -2166,6 +2175,16 @@ func resolveCacheConvID(body []byte, hdr http.Header, sessKey string) string {
 		return v
 	}
 	return sessKey
+}
+
+// stableConvID 将粘性会话键（如首条 user 消息指纹 "fp:<hex>" 或入站 X-Session-ID）
+// 映射为确定性的 32 位小写 hex（对齐官方客户端 X-Conversation-ID 形态，跨轮且跨重启恒定）。
+func stableConvID(stickyKey string) string {
+	if stickyKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("wb2a:conv:" + stickyKey))
+	return hex.EncodeToString(sum[:16])
 }
 
 // 【P1-7】上游风控限制的记账与整池波次暂停。
