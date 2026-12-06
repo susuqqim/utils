@@ -1,16 +1,16 @@
 {
-  "version": "1.11.34",
-  "sha256": "c9f96839cd5bc874b25e0f908efaa9fd00e3dc9c5a7638f6dfc0c78bacd4e7d5",
-  "size": 12350976,
+  "version": "1.11.35",
+  "sha256": "ee81ada04a8bfa1763fc1a03b688a679359a1e6a049ee946b5547ca002f7e1ff",
+  "size": 12352000,
   "urls": [
-    "https://github.com/susuqqim/utils/releases/download/v1.11.34/wb2api-core.exe"
+    "https://github.com/susuqqim/utils/releases/download/v1.11.35/wb2api-core.exe"
   ],
-  "generated": "2026-12-03T01:32:06",
-  "notes": "# WorkBuddy2API 更新说明（1.11.34）\n\n二进制内报版本：**1.11.34-panel**（构建戳 74b8bf1）。\n\n## 新增能力\n\n### 1. 出站 Chat 请求体 Gzip 压缩（P1-1）\n- 对齐官方 WorkBuddy Desktop / CLI `GzipRequestProcessor`，对出站 `/v2/chat/completions`（含国际版路径回退）请求体启用 `Content-Encoding: gzip` 压缩，显著降低长 Agent 多轮会话上行带宽占用；\n- 严格限定仅作用于 Chat 端点（不触碰 billing / refresh / models / images）；单次压缩复用支持 TLS 握手重试与路径回退；`11128` 出站取证落盘仍保持可读明文 JSON；\n- 支持 `config.json` `features.gzip_chat_body`（默认 `true`）与环境变量 `WB2A_GZIP_CHAT_BODY` 开关控制。\n\n### 2. 小预算请求跳过默认思考注入 & 工具 JSON Schema 深度清洗（P0-1 / P0-2）\n- 当 `max_tokens <= 1024` 且未显式指定 `thinking.type` 或有效 effort 时，跳过默认思考/档位注入，避免标题生成、短分类等请求被思维链耗尽输出预算；\n- 深度清洗 `tools[].parameters`：转义感知修复 `\\_` / `\\0` / UTF-16 代理对正则、tuple `items` 归一化、`type`/`required`/`enum` 去重清理、根级 `$ref` + `allOf`/`anyOf`/`oneOf` 展平，内置防 DAG / 别名 `$ref` 扇出 DoS 的双层去重与工作量预算。\n\n### 3. Chat 协议 `extra_fields` 思考签名保持与自愈（P0-3）\n- 新增进程内有界 LRU `ExtraFieldsStore`（2048 turns / 64 MiB）与流式/非流式旁路采集（兼容 DSML 标记修复流，且严格位于 OpenAI 响应白名单之前，客户端零泄漏），实现跨轮思考签名回填；\n- 遇上游 `400 BAD_SIGNATURE` 时自动淘汰陈旧签名并无罚号同号重试一次（兼容 `MaxRotate=1`）；\n- 非 DeepSeek 模型自动将 `reasoning_content` / `reasoning_details` 统一迁移至 `reasoning`（DeepSeek 双字段镜像语义保持不变）。\n\n### 4. 模型消息形态与动态 `11128` 渠道拒收自愈（P1-2 / P1-3）\n- **`kimi-k3.1-pro` 兼容**：纯工具调用 `assistant` 轮空 `content` 自动补单空格 `\" \"`（在工具配对合并与孤儿清理之后执行）；\n- **`11153` `replyAfterTools` 桥接**：工具结果后紧跟用户消息被 `11153` / `\"must end with a user message\"` 拒收时自动插入空 `assistant` 桥接重试，并在重试成功后学习按 `(realm, model)` 主动生效；\n- **路径安全 `hideDsh` 与动态 `11128` 两级降级阶梯**：按角色分层脱敏且纯 Go 边界扫描保护 `/root/DSH/...`、`DSH_HOME`、`DSH.md` 等路径/标识符；遇未知 `11128` 渠道拒收自动执行 `commaPaused` → `systemAsUser` 两级无罚号自愈并按 SHA-256 指纹学习缓存。\n\n## 修复与优化\n\n- 默认客户端版本段对齐官方最新桌面端（CN `5.11.3` / Global `5.11.7` / CLI `2.176.0`）；\n- 补齐 `workspace root` / `TraeCode` 11128 脱敏、背靠背 `tool_calls` 去重与防遮挡；\n- 导入到期时间归一化、手动保活覆盖禁用号、401 单飞刷新与不可续期前端提示；\n- 入站非法 JSON 本地直返 `400 invalid_request` + UTF-8 BOM 剥离、全仓日志 UTF-8 rune 安全截断、孤儿裸 `invoke` 观测点。\n\n## 升级\n\n面板「立即更新」，或 `msiexec /i workbuddy2api-1.11.34-x64.msi /passive`。\n",
+  "generated": "2026-12-06T20:46:35",
+  "notes": "# WorkBuddy2API 更新说明（1.11.35）\n\n二进制内报版本：**1.11.35-panel**（构建戳 017ab95）。\n\n## 修复与优化\n\n### 1. 稳定 `X-Conversation-ID` 派生，修复多副本集群 KV-Cache 缓存命中率下降\n- 标准 OpenAI 兼容客户端（如 ZCode、DeepSeek Harness 等）在未显式携带 `conversation_id` / `session_id` 或 `X-Conversation-ID` 请求头时，此前会落回每轮随机 `NewMessageID()`，导致同一会话的不同轮次在上游多副本推理集群（如 `deepseek-v4.1-flash`）中被打散到不同副本、出现锯齿状掉缓存；\n- 现改为在 `sessKey` 为空时由粘性会话键 `stickyKey`（入站 `X-Session-ID` 或首条 `user` 消息指纹）派生确定性 32 位小写 hex（`sha256(\"wb2a:conv:\" + stickyKey)[:16]`），跨轮且跨网关重启恒定，实测连续 16 轮对话热轮命中率稳定在 **98.2%**（锯齿跌落归零）。\n- 补齐单元测试 `TestStableConvID` 与端到端回归测试 `TestChatFingerprintStableConversationID`。\n\n## 升级\n\n面板「立即更新」，或 `msiexec /i workbuddy2api-1.11.35-x64.msi /passive`。\n",
   "msi": {
-    "name": "workbuddy2api-1.11.34-x64.msi",
-    "url": "https://github.com/susuqqim/utils/releases/download/v1.11.34/workbuddy2api-1.11.34-x64.msi",
-    "sha256": "0c25053643fc17b1152c1771f738170f5babfd8fc2f15c3ee3566e6e7057d7c5",
-    "size": 4386816
+    "name": "workbuddy2api-1.11.35-x64.msi",
+    "url": "https://github.com/susuqqim/utils/releases/download/v1.11.35/workbuddy2api-1.11.35-x64.msi",
+    "sha256": "76044fd60c0a2d303ba1f74e37e2cf0ab092729cc295f5dc87843f06f6646e8f",
+    "size": 4382720
   }
 }
