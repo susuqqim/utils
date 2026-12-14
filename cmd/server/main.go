@@ -41,7 +41,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.11.36-panel"
+const appVersion = "1.11.37-panel"
 
 // restartHidden 为真时（托盘模式），重启子进程用 CREATE_NO_WINDOW 拉起，
 // 避免新控制台闪窗；仅 Windows 生效（见 restart_windows.go）。
@@ -337,6 +337,10 @@ func main() {
 		CatHours:               cfg.Schedule.CatHours,
 		BlackcatHours:          cfg.Schedule.BlackcatHours,
 		ActivityReportCount:    cfg.Schedule.ActivityReportCount,
+		KeepaliveRenewBefore:   cfg.Schedule.KeepaliveRenewBeforeD,
+		TaskSlotJitter:         cfg.Schedule.TaskSlotJitterD,
+		TaskAccountDelay:       cfg.Schedule.TaskAccountDelayD,
+		TaskAccountJitter:      cfg.Schedule.TaskAccountJitterD,
 		CheckinDisabled:        !cfg.Schedule.CheckinEnabled,
 		GrowthDisabled:         !cfg.Schedule.GrowthEnabled,
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
@@ -970,6 +974,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		!newCfg.Schedule.CatEnabled, !newCfg.Schedule.BlackcatEnabled,
 		!newCfg.Schedule.GrowthEnabled)
 	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
+	sch.SetTaskTiming(
+		newCfg.Schedule.KeepaliveRenewBeforeD,
+		newCfg.Schedule.TaskSlotJitterD,
+		newCfg.Schedule.TaskAccountDelayD,
+		newCfg.Schedule.TaskAccountJitterD)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 	sch.SetEnterpriseGate(newCfg.EnterpriseGate)
 	// 热开积分保底（0 → 正值）时补一次倍率预热：预热原本只在启动时跑，而启动时保底通常

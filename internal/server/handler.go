@@ -179,15 +179,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 客户端常需要跨域直连本机网关。**api_key 为空时网关不鉴权**，此时若仍回 `*`，
 	// 用户浏览器里打开的任意网页都能驱动本机网关（烧积分、读 /status 账号画像）；
 	// 故只在无密钥时收紧：仅"Host 指向本机回环 + 同源"的请求放行（见 keylessRequestAllowed，
-	// 判据以 Host 为主，防 DNS rebinding）。
-	if h.loadLive().APIKey == "" && !keylessRequestAllowed(r) {
+	// 判据以 Host 为主，防 DNS rebinding），且 ACAO 仅回显本机回环 Origin（绝不回 `*`）。
+	keyless := h.loadLive().APIKey == ""
+	if keyless && !keylessRequestAllowed(r) {
 		log.Printf("WARN: [server] 拒绝非本机来源 Host=%q Origin=%q（api_key 为空时不鉴权的兜底）；如需跨机/跨域访问请先设置 api_key",
 			r.Host, r.Header.Get("Origin"))
 		writeOpenAIError(w, http.StatusForbidden, "cross_origin_denied",
 			"gateway has no api_key configured; only loopback (127.0.0.1/localhost) same-origin access is allowed — set api_key to allow other origins")
 		return
 	}
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if keyless {
+		// 免鉴权模式：仅对本机回环 Origin 回显（带 Vary: Origin）；无 Origin / 非回环 Origin
+		// 不写 Access-Control-Allow-Origin，避免任意网页借浏览器驱动本机网关。
+		if origin := r.Header.Get("Origin"); isLoopbackOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
 	if r.Method == "OPTIONS" {
@@ -976,9 +986,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		heldUID = acct.UID
 
-		// token 临近过期 → 先 refresh（失败冷却换号）
+		// token 临近过期 → 先 refresh（失败冷却换号）。
+		// 使用 RefreshTokenIfNeeded：单飞锁内二次确认到期并原子落盘（BackfillRealm +
+		// SaveAtomic），消除并发请求重复轮换 refreshToken 与丢写盘的风险。
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
+			if rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); rerr != nil {
 				lastErr = rerr
 				var ue *upstream.Error
 				if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead {
@@ -1000,12 +1012,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.cfg.Pool.NoteError(acct.UID)
 					fail(acct.UID)
 					continue
-				}
-			} else {
-				acct.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-				if err := acct.SaveAtomic(); err != nil {
-					// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-					log.Printf("ERR: [server] chat refresh uid=%s: save auth failed: %v", logfmt.UID8(acct.UID), err)
 				}
 			}
 		}
@@ -1176,7 +1182,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// （此前会落到 503 no_healthy_account + lastErr 泄露 11128 与账号语义）。
 				// 不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError），但 content_blocked
 				// 是本请求的终态——换任何账号都会撞同一审核，轮转纯属浪费时间。
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
 				fail(acct.UID)
 				msg := upstream.ContentBlockedClientMessage(string(respBody))
 				writeOpenAIError(w, http.StatusBadRequest, "content_blocked", msg)
@@ -1191,7 +1197,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// （code/msg/requestId 原样，含真实 token 数与上限值——上游原文是最有价值
 			// 的错误信息，客户端必须看到，禁止固定词覆盖）。
 			if kind == upstream.ErrPromptTooLong {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
 				fail(acct.UID)
 				writeOpenAIError(w, http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)))
 				st.status = http.StatusBadRequest
@@ -1200,7 +1206,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 图片格式/数据无效：立即透传上游原文回客户端，不罚号不轮转。
 			// 同一 body 换账号仍是同样的解析结果，轮转只会放大无效请求。
 			if kind == upstream.ErrImageInvalid {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1232,7 +1238,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// clampGPTMinMaxTokens），换号可能成功 ⇒ 必须保留轮转，并在末端以 sawBadParams
 			// 归 400。审查 A 的 P1-2 正是这一点。
 			if kind == upstream.ErrBadParams && upstream.IsRequestParseFailure(string(respBody)) {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1260,7 +1266,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 末端按 sawBadParams 归 400（恢复 fast-fail 之前的终态语义）。
 				sawBadParams = true
 			}
-			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
+			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
 			fail(acct.UID)
 			// 【P1-7】11140 账号画像风控：默认**不跨号重试**。同一请求继续换号会被上游
 			// 视为同源批量试探，把整池账号逐个连坐（实测 6 分钟内 3 个号连续被限制）。
@@ -1366,7 +1372,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if upstream.IsProviderOverload(errFrame) {
 					log.Printf("WARN: [server] stream uid=%s model=%s: 11134 供应商过载（不罚号、不冷却）payload=%s",
 						logfmt.UID8(acct.UID), bareModel, logfmt.Truncate(errFrame, 200))
-				} else {
+				} else if !errors.Is(serr, upstream.ErrEmptyDSMLReply) {
 					h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel)
 				}
 				st.status = http.StatusServiceUnavailable
@@ -1388,6 +1394,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case st.status == 499:
 				log.Printf("[server] chat_stream uid=%s: client stopped generation, upstream aborted in seconds", logfmt.UID8(acct.UID))
+			case serr != nil && errors.Is(serr, upstream.ErrEmptyDSMLReply):
+				// 纯孤立 DSML 闭合标签空回复：上游模型偶发输出残缺，不是账号故障。
+				// sse.go 已向客户端写出 error 帧；这里只记 WARN + 记为失败请求（st.status=502
+				// 令下方 recordAttempt 记 ok=false），绝不冷却/熔断/惩罚账号。
+				log.Printf("WARN: [server] chat_stream uid=%s model=%s: %v（纯孤立 DSML 闭合标签空回复，不罚账号）",
+					logfmt.UID8(acct.UID), bareModel, serr)
 			case serr != nil:
 				log.Printf("ERR: [server] chat_stream uid=%s: upstream stream error（已向客户端补 error 帧）: %v", logfmt.UID8(acct.UID), serr)
 			}
@@ -1486,7 +1498,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// （见 upstream/dsml.go）。仅当客户端声明过 tools 时才挂修复器——未声明时
 		// 修复器整体禁用，聚合响应一个字节都不动。
 		if len(declaredTools) > 0 {
-			mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, false)
+			mrepair, rerr := upstream.RepairAggregatedResponseEx(resp, declaredTools, false)
+			if rerr != nil {
+				// 纯孤立 DSML 闭合标签空回复：上游模型偶发输出残缺，不是账号故障。
+				// 记 WARN + 失败请求（ok=false），向客户端返回 502 标准 OpenAI 错误 JSON，
+				// 绝不冷却/熔断/惩罚账号。
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, attemptStarted, false, false, 0)
+				if errors.Is(rerr, upstream.ErrEmptyDSMLReply) {
+					log.Printf("WARN: [server] non-stream uid=%s model=%s: %v（纯孤立 DSML 闭合标签空回复，不罚账号）",
+						logfmt.UID8(acct.UID), bareModel, rerr)
+				} else {
+					log.Printf("ERR: [server] non-stream uid=%s model=%s: repair response failed: %v",
+						logfmt.UID8(acct.UID), bareModel, rerr)
+				}
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_empty_reply", rerr.Error())
+				st.status = http.StatusBadGateway
+				return
+			}
 			if n := mrepair.Converted(); n > 0 {
 				log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 					bareModel, n, len(declaredTools))
@@ -1895,6 +1923,26 @@ func hostOnly(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 }
 
+// isLoopbackOrigin 判断 CORS Origin 是否属于本机回环源：
+// http/https + localhost / 127.0.0.0/8 / [::1]，允许可选端口。
+// 仅用于免鉴权模式回显 Access-Control-Allow-Origin；绝不回显 `*` 或外域 Origin。
+func isLoopbackOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return isLoopbackHost(u.Host)
+}
+
 // isLoopbackHost 判断 host:port 是否指向本机回环：localhost、127.0.0.0/8、::1。
 // **不含 0.0.0.0**：它是"绑定任意本地接口"的通配语义，不是回环别名。
 func isLoopbackHost(hostport string) bool {
@@ -1955,10 +2003,16 @@ func (h *Handler) noteUpstreamSuccess(uid, stickyKey string) {
 //
 // body 仅在 ErrSoftRate 分支用于识别上游 6004 模型级限流并解析重置时间；model 为请求
 // 携带的模型名（触发 6004 时记录以便后续切模型豁免）。
+// challenge 为可选的 401 WWW-Authenticate 挑战头（变参以保持对既有 4 参单测调用的兼容），
+// 用于 ErrAuthInvalid Refresh 失败时识别已吊销会话（revoked）。
 //
 // 恢复出口：CoolSoft/CoolHard 各自到期自动恢复；熔断按其指数退避截止到期；
 // 成功（NoteSuccess）清 fails/熔断；签到解冻（ReenableIfCredits→reviveCoolingLocked）只清冷却，不动熔断。
-func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string) {
+func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, challenge ...string) {
+	chal := ""
+	if len(challenge) > 0 {
+		chal = challenge[0]
+	}
 	switch kind {
 	case upstream.ErrModelBlocked:
 		// 11134 是供应商过载：不得写 (账号,模型) 负缓存。
@@ -1988,6 +2042,18 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		jitter := time.Duration(time.Now().UnixNano()%30) * time.Second
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, 90*time.Second+jitter, "upstream WAF 403")
 	case upstream.ErrSoftRate:
+		// 14024 模型池限额（UsageLimitExceededModelPool）：按 (账号, 模型) 软冷却，
+		// 只冷却该账号的对应模型、绝不牵连同账号切换其他模型。
+		// 优先用上游给出的重置时间；即使响应不携带重置时间（!ok）也必须走模型级冷却
+		// （time.Now()+softCooldown），不能退回账号级 Cooldown 连坐其它模型。
+		if upstream.IsModelPoolLimit(body) {
+			resetAt, ok := upstream.ParseSoftRateReset(body)
+			if !ok {
+				resetAt = time.Now().Add(h.softCooldown())
+			}
+			h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "14024 model pool limit")
+			return
+		}
 		// 模型级 6004 且带「将在 … 重置」时间（issue #31）：冷却到上游明说的重置墙钟
 		// （封顶 soft_rate_max），记录触发模型 → 该账号对**其他模型**请求可豁免冷却。
 		// 解析失败（无时间文案 / 非 6004）→ 退回既有 600s 基数 + 指数退避现况。
@@ -2014,6 +2080,20 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			rerr := h.cfg.Upstream.RefreshAfter401(a)
 			if rerr == nil {
 				log.Printf("[pool] 401 invalid_token uid=%s → refresh 成功，账号留在池内", logfmt.UID8(uid))
+				return
+			}
+			// 已吊销会话：上游对 refreshToken 一次性轮换，旧 RT 重放会明确返回
+			// revoked/invalid_grant 并作废整条令牌链。刷新失败时一旦识别到 revoked 特征
+			// （rerr 挑战头/正文，或响应 challenge/body 含 revoked），立即禁用要求重登，
+			// 不再累计 3 次 NoteSessionDead 拖到阈值才禁用。
+			revoked := upstream.IsSessionRevoked(rerr) ||
+				upstream.IsSessionRevoked(&upstream.Error{Msg: body, Challenge: chal}) ||
+				strings.Contains(strings.ToLower(body), "revoked") ||
+				strings.Contains(strings.ToLower(chal), "revoked")
+			if revoked {
+				h.cfg.Pool.Disable(uid, "session revoked (re-login required)")
+				log.Printf("WARN: [pool] 401 uid=%s: upstream session revoked (challenge=%q) → 立即禁用（需重新登录）: %v",
+					logfmt.UID8(uid), logfmt.Truncate(chal, 120), rerr)
 				return
 			}
 			var rue *upstream.Error

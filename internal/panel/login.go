@@ -11,6 +11,7 @@ package panel
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/pool"
+	"workbuddy2api/internal/upstream"
 )
 
 const (
@@ -58,6 +61,28 @@ func commonHeaders(req *http.Request, origin string) {
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", origin+"/")
 	req.Header.Set("User-Agent", clientUA)
+	// 国内版 5.13.1 桌面端发起授权时会带上设备三头（服务端据此做设备会话归属）。
+	// global 域官方 web 链路不带，故只对 CN Origin 补，保持 global 零回归。
+	if origin == originRefererCN {
+		dev := cnDeviceID()
+		req.Header.Set("X-Device-Id", dev)
+		req.Header.Set("X-Channel-Device-Id", dev)
+		req.Header.Set("X-Device-Name", "MacBook%20Pro")
+	}
+}
+
+// cnDeviceID 由主机名稳定派生的设备标识（小写 UUID v4 形态）。
+//
+// 官方桌面端的 X-Device-Id / X-Channel-Device-Id 是同一台机器上稳定不变的
+// UUID v4；面板进程内没有持久化设备标识，用主机名做确定性派生：同一主机每次
+// 启动一致、不同主机不撞。auth/state 阶段还没有 state 可用，所以取主机维度。
+func cnDeviceID() string {
+	host, _ := os.Hostname()
+	sum := sha256.Sum256([]byte("workbuddy2api-device:" + host))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // validUID 校验上游返回的 uid 是否可安全用于拼文件名。
@@ -247,11 +272,14 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Pool.Add(a)
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
+	// 可用账号集变了：立即失效积分构成缓存，避免 5 分钟 TTL 内页面仍显示旧集合。
+	p.invalidatePackagesCache()
 
 	// 顺带签到 + 余额刷新（幂等；失败不影响登录结果，只体现在返回字段里）。
 	// realm 分支：CN 走 DailyCheckin；global 无 CN 签到体系，改为注册激活 + trial 领取
 	// （D4 门控同 scheduler：CN 任务端点对 global 不发起任何调用）。
 	checkinMsg := ""
+	ckStatus := ""
 	remain := int64(-1)
 	total := int64(0)
 	if sess.realm == "global" {
@@ -271,11 +299,35 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 			log.Printf("panel: global trial uid=%s 已领", acct.UID)
 		}
 	} else {
+		ckStatus = "ok"
 		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-			checkinMsg = err.Error()
+			if upstream.IsAlreadyCheckin(err) {
+				// 幂等「今天已签到」= 已签语义，不是登录失败：不进错误提示。
+				ckStatus = "already"
+				checkinMsg = "今天已签到"
+			} else {
+				ckStatus = "fail"
+				checkinMsg = err.Error()
+			}
+		}
+		// 热加载即落「今日已签」标记（与 scheduler.CheckinAll 同口径）：
+		// 否则面板卡片要等到下一轮排程才知道这个号今天已经签过。
+		if ckStatus != "fail" {
+			p.cfg.Pool.NoteCheckin(acct.UID, ckStatus)
 		}
 	}
-	if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
+	// 初始余额改走带到期明细的接口：新号入池立刻带上快过期积分与最早到期信息，
+	// 面板的到期提醒不必等首轮余额刷新。失败回落 UserResource（只补余额，不丢登录结果）。
+	if detail, derr := p.cfg.Upstream.ResourceDetail(a); derr == nil && detail != nil {
+		remain, total = detail.Remain, detail.Size
+		pkgs := make([]pool.PackageItem, 0, len(detail.PackageList))
+		for _, pkg := range detail.PackageList {
+			pkgs = append(pkgs, pool.PackageItem{Remain: pkg.Remain, Expire: pkg.Expire})
+		}
+		p.cfg.Pool.UpdateResourceDetail(acct.UID, detail.Remain, detail.EarliestExpire,
+			detail.Urgent24hRemain, detail.Urgent72hRemain, pkgs...)
+		p.cfg.Pool.ReenableIfCredits(acct.UID, detail.Remain, detail.Size)
+	} else if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
 		remain, total = rm, tt
 		p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
 	}

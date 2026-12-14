@@ -210,9 +210,21 @@ async function loadOverview(quiet) {
     overviewData = d;
     $('sTotal').textContent = d.total;
     $('sHealthy').textContent = d.healthy;
-    const remSum = (d.accounts || []).reduce((a, s) => a + (s.credits || 0), 0);
-    const totSum = (d.accounts || []).reduce((a, s) => a + (s.credits_total || 0), 0);
-    $('sCredits').textContent = totSum > 0 ? remSum + ' / ' + totSum : remSum;
+    // P2-1：已禁用号不参与总积分/到期聚合（paused 暂停选号仍计入，单号卡片照常显示余额）。
+    const accList = d.accounts || [];
+    const offAccs = accList.filter(a => a && a.disabled);
+    const counted = offAccs.length ? accList.filter(a => a && !a.disabled) : accList;
+    const remSum = counted.reduce((a, s) => a + (s.credits || 0), 0);
+    const totSum = counted.reduce((a, s) => a + (s.credits_total || 0), 0);
+    if ($('sCredits')) {
+      $('sCredits').textContent = (totSum > 0 ? remSum + ' / ' + totSum : String(remSum)) +
+        (offAccs.length ? '（不含 ' + offAccs.length + ' 个已禁用）' : '');
+    }
+    // 到期提醒：后端已排除禁用号；缺字段时前端自行聚合（同样排除禁用）。
+    const urgent48 = d.urgent_48h_credits != null ? d.urgent_48h_credits
+      : counted.reduce((s, a) => s + (a.urgent_48h_remain || 0), 0);
+    const urgent72 = d.urgent_72h_credits != null ? d.urgent_72h_credits
+      : counted.reduce((s, a) => s + (a.urgent_72h_remain || 0), 0);
 
     // 本地改造接轨：积分消耗统计与临期抢救展示
     if ($('sDailyCost')) {
@@ -222,11 +234,11 @@ async function loadOverview(quiet) {
       $('sTotalCost').textContent = (d.total_credits_used != null ? Number(d.total_credits_used).toFixed(1) : '0.0') + ' c';
     }
     if ($('sUrgent') && $('statUrgent')) {
-      if (d.urgent_48h_credits > 0) {
-        $('sUrgent').textContent = d.urgent_48h_credits + ' c (紧急)';
+      if (urgent48 > 0) {
+        $('sUrgent').textContent = urgent48 + ' c (紧急)';
         $('statUrgent').className = 'stat bad';
-      } else if (d.urgent_72h_credits > 0) {
-        $('sUrgent').textContent = d.urgent_72h_credits + ' c (临期)';
+      } else if (urgent72 > 0) {
+        $('sUrgent').textContent = urgent72 + ' c (临期)';
         $('statUrgent').className = 'stat warn';
       } else {
         $('sUrgent').textContent = '0 c';
@@ -2135,7 +2147,10 @@ function renderPackages(d) {
       '</div>';
   }).join('');
 
-  $('pkNote').textContent = list.length + ' 个账号 · 实时查询上游';
+  if ($('pkNote')) {
+    $('pkNote').textContent = list.length + ' 个账号 · 实时查询上游' +
+      (Number(d.excluded_disabled) > 0 ? '（已排除 ' + Number(d.excluded_disabled) + ' 个已禁用）' : '');
+  }
 
   // 逐包明细：每个账号一个表，包的**面额**列是重点
   $('pkDetail').innerHTML = list.map(a => {

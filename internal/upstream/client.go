@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -107,6 +108,24 @@ func (e *Error) Error() string {
 		ch = " (www-authenticate: " + e.Challenge + ")"
 	}
 	return fmt.Sprintf("upstream %s (http %d)%s: %s", e.Kind, e.Status, ch, e.Msg)
+}
+
+// IsSessionRevoked 报告 err 是否携带「会话/令牌已被上游吊销」信号（*Error 的挑战头或正文）。
+// 上游对 refreshToken 执行一次性轮换与重放吊销：旧 RT 再次提交会返回 12153 invalid_grant
+// "refresh token revoked" 并作废整条令牌链，调用方据此应停止重试/清令牌而非继续轮换。
+func IsSessionRevoked(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	ch := strings.ToLower(ue.Challenge)
+	msg := strings.ToLower(ue.Msg)
+	for _, m := range []string{"session has been revoked", "refresh token revoked", "token has been revoked"} {
+		if strings.Contains(ch, m) || strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // hardMarkers 余额不足关键词（小写比较 + 中文原文比较双通道）。
@@ -353,12 +372,53 @@ const softRateResetRe = `将在 (.+?) 重置`
 // softRateTimeLayout 上游重置时间的格式（无时区后缀；时区固定 UTC+8）。
 const softRateTimeLayout = "2006-01-02 15:04:05"
 
-// IsModelRateLimit 报告 429 body 是否明确指向模型级限流（业务 code 6004）。
+// modelPoolLimitCode 上游「模型池限额」业务码（UsageLimitExceededModelPool）。
+// 与 6004 同属模型级限流：切模型即可用，不应罚整个账号。
+const modelPoolLimitCode = "14024"
+
+var (
+	// `"code":6004` / `"code": 6004` / `"code":"6004"` 均可命中（JSON 空格容差）。
+	// 尾部边界 `(?:[^0-9]|$)` 是必须的：否则 `"code":60040` / `"code":140240` 会因
+	// **前缀**命中而把无关错误误判成模型级限流（放走账号冷却 / 错误透出重置时间）。
+	modelRateLimitCodeRe = regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?(?:[^0-9]|$)`)
+	modelPoolLimitCodeRe = regexp.MustCompile(`"code"\s*:\s*"?` + modelPoolLimitCode + `"?(?:[^0-9]|$)`)
+	// offlineReplacementRe 匹配 11166 下线提示中的替代模型：`(replacement: <model>)`。
+	offlineReplacementRe = regexp.MustCompile(`(?i)\(\s*replacement\s*:\s*([^)]+?)\s*\)`)
+)
+
+// IsModelPoolLimit 报告 body 是否为「模型池限额」（14024 / UsageLimitExceededModelPool）。
+func IsModelPoolLimit(body string) bool {
+	// 优先真 JSON 遍历（结构化 code，数字/字符串形态都精确等值）；
+	// 非完整 JSON 的碎片再用带尾边界的正则兜底。
+	if hasBusinessCode(body, modelPoolLimitCode) {
+		return true
+	}
+	if modelPoolLimitCodeRe.MatchString(body) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(body), "usagelimitexceededmodelpool")
+}
+
+// IsModelRateLimit 报告 body 是否明确指向模型级限流（业务 code 6004 或 14024）。
 // 用于区分"账号级软限流"（按账号冷却）与"模型级用量限流"（切模型即可用）。
 func IsModelRateLimit(body string) bool {
-	// `"code":6004` / `"code": 6004` / `"code":"6004"` 均可命中（JSON 空格容差）。
-	re := regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?`)
-	return re.MatchString(body)
+	if hasBusinessCode(body, modelRateLimitCode) {
+		return true
+	}
+	return modelRateLimitCodeRe.MatchString(body) || IsModelPoolLimit(body)
+}
+
+// ParseOfflineReplacement 从 11166 模型下线文案中提取替代模型名：
+// 形如 `model [gemini-4-hydrogen] is offline since 2026-12-03 (replacement: gemini-3.5-flash)`。
+// 未命中返回空串。
+func ParseOfflineReplacement(body string) string {
+	m := offlineReplacementRe.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return ""
+	}
+	rep := strings.TrimSpace(m[1])
+	rep = strings.Trim(rep, "\"'`")
+	return strings.TrimSpace(rep)
 }
 
 // ParseSoftRateReset 从 429 body 解析「将在 … 重置」时间（上游 UTC+8 文案）。
@@ -422,7 +482,7 @@ var transientModelBlockMarkers = []string{
 //
 // 旧实现只认 11102（且只在 4xx 分支），于是 11158 这类码会落到 ErrServer ⇒ **喂熔断、罚整个账号**，
 // 而实际上换模型就好、账号完全健康（用户可能连续被"熔断"掉一池号）。
-var modelLevelCodes = []string{"11102", "11134", "11150", "11158", "11129"}
+var modelLevelCodes = []string{"11102", "11134", "11150", "11158", "11129", "11166"}
 
 // hasModelLevelCode 报告 body 是否带模型级业务码。
 func hasModelLevelCode(body string) bool {
@@ -556,6 +616,11 @@ func ClassifyResp(status int, body, challenge string) ErrKind {
 			return ErrAccountFault
 		}
 	}
+	// 14024 模型池限额（UsageLimitExceededModelPool）：模型级软限流语义，
+	// 在 429 / 其它 4xx / 5xx 均需命中，且优先于 ErrClient。
+	if IsModelPoolLimit(body) {
+		return ErrSoftRate
+	}
 	for _, m := range softRateMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) || strings.Contains(body, m) {
 			return ErrSoftRate
@@ -590,9 +655,9 @@ func ClassifyResp(status int, body, challenge string) ErrKind {
 	}
 	// 11102「该后端无此模型」业务码：语义唯一（模型维度的不可用），与状态码无关，
 	// 故最先判定。hasBusinessCode 是真 JSON 遍历，空格/引号形态无关。
-	if status >= 400 && status < 500 && hasModelLevelCode(body) {
-		// 模型级业务码（11102/11134/11150/11158/11129）：换模型或换号即可，账号本身健康，
-		// 归 ErrModelBlocked ⇒ 落 (账号,模型) 负缓存，不熔断整池。
+	if status >= 400 && status < 500 && (hasModelLevelCode(body) || strings.Contains(lower, "is offline since")) {
+		// 模型级业务码（11102/11134/11150/11158/11129/11166）：换模型或换号即可，账号本身健康，
+		// 11166 是模型下线（文案含 "is offline since"），同样归 ErrModelBlocked。
 		return ErrModelBlocked
 	}
 	if status == http.StatusNotFound {
@@ -1241,12 +1306,100 @@ func (c *Client) doJSONOnce(req *http.Request) (json.RawMessage, bool, error) {
 		// TLS 握手超时已在 doRetryTLS 内重试过一次仍失败 ⇒ 交给外层再试一次
 		return nil, isTLSHandshakeErr(err), err
 	}
+	return parseJSONResponse(resp)
+}
+
+// doJSONNoReplayAfterWrite 发送一次性令牌（refreshToken）刷新请求：一旦请求已经写出到网络，
+// 绝不重放（上游对 refreshToken 做一次性轮换与重放吊销，旧 RT 再提交会导致整条令牌链作废）。
+// 仅当第 1 次尝试失败且 httptrace 确认请求**尚未写出**（建连/TLS 握手失败等连接级错误）时重试 1 次；
+// 一旦 wroteRequest 为真，任何超时、响应截断（isTruncatedJSONErr）、408/502/503 都绝不重放。
+func (c *Client) doJSONNoReplayAfterWrite(req *http.Request) (json.RawMessage, error) {
+	const attempts = 2
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		r := req
+		if i > 0 {
+			var cerr error
+			r, cerr = cloneRequest(req)
+			if cerr != nil {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		var wroteRequest atomic.Bool
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
+		}
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
+		client := c.HTTP
+		if client == nil {
+			client = http.DefaultClient
+		}
+		resp, err := client.Do(r)
+		if err != nil {
+			lastErr = err
+			if wroteRequest.Load() {
+				// 请求已发往上游：绝不重放，避免旧 RT 重放吊销整条令牌链。
+				return nil, err
+			}
+			if i == 0 && (isTLSHandshakeErr(err) || isConnLevelRetryable(err)) {
+				continue
+			}
+			return nil, err
+		}
+		data, _, perr := parseJSONResponse(resp)
+		if perr == nil {
+			return data, nil
+		}
+		lastErr = perr
+		// HTTP 响应已收到（408/502/503/截断 JSON 等）⇒ 请求必然已写出，绝不重放。
+		return nil, perr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("request body is not replayable")
+	}
+	return nil, lastErr
+}
+
+// isConnLevelRetryable 报告 err 是否属于「请求尚未写出」的连接级传输错误（可安全重试）。
+func isConnLevelRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isTLSHandshakeErr(err) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, m := range []string{
+		"connection refused", "connection reset", "no such host",
+		"network is unreachable", "connect: cannot assign", "connect: network",
+	} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseJSONResponse 读取响应并解析统一信封（doJSONOnce 与无重放刷新路径共用）。
+func parseJSONResponse(resp *http.Response) (json.RawMessage, bool, error) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
 		ch := truncate(strings.TrimSpace(resp.Header.Get("Www-Authenticate")), 160)
 		kind := ClassifyResp(resp.StatusCode, string(raw), ch)
-		return nil, false, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), Challenge: ch}
+		return nil, false, &Error{Kind: kind, Status: resp.StatusCode, Msg: sanitizeErrBody(string(raw), 200), Challenge: ch}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1254,13 +1407,67 @@ func (c *Client) doJSONOnce(req *http.Request) (json.RawMessage, bool, error) {
 		return nil, isTruncatedJSONErr(err), fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
 	}
 	if env.Code != 0 {
-		kind := Classify(resp.StatusCode, env.Msg)
+		msg := env.Msg
+		if strings.TrimSpace(msg) == "" {
+			// 上游偶尔只给结构化 message/error.message 或纯 body：避免 error.msg 退化成空串。
+			if m := extractEnvelopeMessage(raw); m != "" {
+				msg = m
+			} else if s := sanitizeErrBody(string(raw), 160); s != "" {
+				msg = s
+			}
+		}
+		kind := Classify(resp.StatusCode, msg)
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, false, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		return nil, false, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(msg, 160))}
 	}
 	return env.Data, false, nil
+}
+
+var (
+	errBearerRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{6,}`)
+	errJWTRe    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*`)
+	errScriptRe = regexp.MustCompile(`(?is)<script[^>]*>.*?</script\s*>`)
+	errStyleRe  = regexp.MustCompile(`(?is)<style[^>]*>.*?</style\s*>`)
+	errSpaceRe  = regexp.MustCompile(`\s+`)
+)
+
+// sanitizeErrBody 脱敏错误正文摘要：隐藏 Bearer / JWT 令牌片段、剥离非 JSON 页面里的
+// script/style 内容、折叠多余空白，并按 rune 边界截断到 max 字节。
+func sanitizeErrBody(raw string, max int) string {
+	s := raw
+	s = errBearerRe.ReplaceAllString(s, "Bearer ***REDACTED***")
+	s = errJWTRe.ReplaceAllString(s, "***REDACTED***")
+	if !json.Valid([]byte(strings.TrimSpace(s))) {
+		lower := strings.ToLower(s)
+		if strings.Contains(lower, "<script") || strings.Contains(lower, "<style") {
+			s = errScriptRe.ReplaceAllString(s, " ")
+			s = errStyleRe.ReplaceAllString(s, " ")
+		}
+	}
+	s = strings.TrimSpace(errSpaceRe.ReplaceAllString(s, " "))
+	if max <= 0 {
+		return ""
+	}
+	return truncate(s, max)
+}
+
+// extractEnvelopeMessage 从业务错误 JSON 顶层提取 message 或 error.message。
+func extractEnvelopeMessage(raw []byte) string {
+	var probe struct {
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return ""
+	}
+	if s := strings.TrimSpace(probe.Message); s != "" {
+		return s
+	}
+	return strings.TrimSpace(probe.Error.Message)
 }
 
 // refreshFlight 一次在途 refresh 的共享结果：done 关闭后 err 可读（close 建立 happens-before）。
@@ -1329,7 +1536,7 @@ func IsRefreshable401(err error) bool {
 }
 
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
-// 调用方负责 SaveAtomic。
+// 并在单飞广播完成前自动 BackfillRealm + SaveAtomic（FilePath 非空时）落盘新 token。
 //
 // 同一账号的并发刷新在这里**单飞**：只有第一个调用者真的打 /token/refresh，
 // 同键的其余调用者阻塞等待并共享同一次结果（防 RT 轮换竞态，见 Client.refreshInFlight）。
@@ -1357,21 +1564,88 @@ func (c *Client) RefreshToken(a *auth.Auth) (err error) {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("refresh panic: %v", r)
 		}
-		fl.err = err
-		c.refreshMu.Lock()
-		delete(c.refreshInFlight, key)
-		c.refreshMu.Unlock()
-		close(fl.done)
-		// 刷新成功 = RT 已被换新（或至少确认可续期）→ 401 负缓存必须撤销。
-		if err == nil {
-			c.refresh401Mu.Lock()
-			delete(c.refresh401Fail, key)
-			c.refresh401Mu.Unlock()
-		}
+		c.finalizeRefreshFlight(a, key, fl, err)
 	}()
 
 	err = c.refreshTokenOnce(a)
 	return err
+}
+
+// finalizeRefreshFlight 完成一次单飞刷新的收尾：成功时**先于 close(fl.done)** 落盘新 token
+// 并广播结果，失败同样广播。落盘失败只记 WARN，绝不覆盖 err 或丢弃内存中已轮换的新 token。
+func (c *Client) finalizeRefreshFlight(a *auth.Auth, key string, fl *refreshFlight, err error) {
+	if err == nil && a != nil {
+		// 老 auth 空 realm → 落盘前补标识（幂等：已有不动）。
+		a.BackfillRealm()
+		at := a.AccessTokenValue()
+		if a.FilePath != "" {
+			if serr := a.SaveAtomic(); serr != nil {
+				// 落盘失败不得覆盖"刷新成功"这一事实：内存中已轮换的新 token 仍可用。
+				log.Printf("WARN: upstream refresh uid=%s: save auth failed: %v",
+					logfmt.UID8(refreshUID(a)), serr)
+			}
+		}
+		// 记录当前代 AT：RefreshAfter401 不再对同一代重复写盘。
+		c.refresh401Mu.Lock()
+		if c.refresh401Saved == nil {
+			c.refresh401Saved = make(map[string]string)
+		}
+		c.refresh401Saved[key] = at
+		c.refresh401Mu.Unlock()
+	}
+	fl.err = err
+	c.refreshMu.Lock()
+	delete(c.refreshInFlight, key)
+	c.refreshMu.Unlock()
+	close(fl.done)
+	// 刷新成功 = RT 已被换新（或至少确认可续期）→ 401 负缓存必须撤销。
+	if err == nil {
+		c.refresh401Mu.Lock()
+		delete(c.refresh401Fail, key)
+		c.refresh401Mu.Unlock()
+	}
+}
+
+// RefreshTokenIfNeeded 仅在 token 将在 skew 内过期（或已过期/无过期时间）时才刷新。
+// 与 RefreshToken 共用同一 refreshInFlight 单飞表与 key：已有同 key 在途时等待并共享结果；
+// 抢到单飞名额后在发网络请求前二次检查 NeedsRefresh —— 前一个刚完成的刷新可能已把 token
+// 刷到远期，此时直接返回 nil，避免前后脚重复轮换 refreshToken。
+func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, skew time.Duration) (err error) {
+	// 快速路径：仍在有效期内直接返回，不触碰单飞表/网络。
+	if a == nil || !a.NeedsRefresh(skew) {
+		return nil
+	}
+	key := refreshKey(a)
+	c.refreshMu.Lock()
+	if c.refreshInFlight == nil {
+		c.refreshInFlight = make(map[string]*refreshFlight)
+	}
+	if fl, ok := c.refreshInFlight[key]; ok {
+		c.refreshMu.Unlock()
+		<-fl.done
+		return fl.err
+	}
+	fl := &refreshFlight{done: make(chan struct{})}
+	c.refreshInFlight[key] = fl
+	c.refreshMu.Unlock()
+
+	// 二次检查（拿到单飞名额后、发网络请求前）：并发刷新可能刚把 token 刷到远期。
+	if !a.NeedsRefresh(skew) {
+		fl.err = nil
+		c.refreshMu.Lock()
+		delete(c.refreshInFlight, key)
+		c.refreshMu.Unlock()
+		close(fl.done)
+		return nil
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("refresh panic: %v", r)
+		}
+		c.finalizeRefreshFlight(a, key, fl, err)
+	}()
+	return c.refreshTokenOnce(a)
 }
 
 // RefreshAfter401 在**上游明确回 401** 后按需刷新一次，具备两处防抖：
@@ -1472,8 +1746,8 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	a.Unlock()
 	c.RefreshHeaders(req, &hdrSnapshot)
 
-	// 网络 I/O（锁外）
-	data, err := c.doJSON(req)
+	// 网络 I/O（锁外）：refreshToken 是一次性轮换令牌，必须走无重放路径（写出一律不重试）。
+	data, err := c.doJSONNoReplayAfterWrite(req)
 	if err != nil {
 		return err
 	}

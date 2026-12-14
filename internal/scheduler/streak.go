@@ -15,6 +15,7 @@ import (
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/cstime"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/upstream"
 )
 
 // RunStreakBonusNow 对所有可用账号执行连登兑换 + 抽奖（幂等：locked/无次数自动跳过）。
@@ -37,6 +38,7 @@ func (s *Scheduler) RunStreakBonusNow(force ...bool) {
 		return
 	}
 	defer s.streakMu.Unlock()
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
 			continue
@@ -48,6 +50,10 @@ func (s *Scheduler) RunStreakBonusNow(force ...bool) {
 		if a.IsGlobal() {
 			continue // D4 门控：global 无 CN 任务体系，不发起任何上游调用
 		}
+		if !first {
+			s.sleepAccountGap()
+		}
+		first = false
 		s.streakBonusAccount(a)
 	}
 }
@@ -78,6 +84,9 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 	}
 
 	full, err := s.cfg.Upstream.GrowthStreakFull(a)
+	if err != nil && upstream.IsRefreshable401(err) && s.handleAuthRefresh401("streak-bonus", a, err, false) {
+		full, err = s.cfg.Upstream.GrowthStreakFull(a)
+	}
 	if err != nil {
 		log.Printf("streak-bonus %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
@@ -102,6 +111,9 @@ func (s *Scheduler) streakBonusAccount(a *auth.Auth) {
 	}
 	// 抽奖：按当前 chances 全抽完（兑换刚发的次数已在服务端累加）。
 	chances, err := s.cfg.Upstream.LotteryChances(a)
+	if err != nil && upstream.IsRefreshable401(err) && s.handleAuthRefresh401("streak-bonus", a, err, false) {
+		chances, err = s.cfg.Upstream.LotteryChances(a)
+	}
 	if err != nil {
 		log.Printf("streak-bonus %s: lottery summary: %v", logfmt.Label(a.UID, a.Nickname), err)
 		return
@@ -142,6 +154,9 @@ func (s *Scheduler) makeupYesterday(a *auth.Auth) {
 		return
 	}
 	missed, err := s.cfg.Upstream.HeatmapYesterdayMissed(a)
+	if err != nil && upstream.IsRefreshable401(err) && s.handleAuthRefresh401("streak-bonus", a, err, false) {
+		missed, err = s.cfg.Upstream.HeatmapYesterdayMissed(a)
+	}
 	if err != nil || !missed {
 		return
 	}

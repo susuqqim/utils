@@ -377,8 +377,15 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		totalDailyCreditsUsed float64
 		urgent48hCredits      int64
 		urgent72hCredits      int64
+		excludedDisabled      int
 	)
 	for _, a := range accounts {
+		// P2-1：积分统计与到期提醒只聚合可用账号。已禁用号不参与选号（11140/12153
+		// 号上的积分事实上已不可花），但仍保留在 accounts 列表里供运维逐个查看余额。
+		if a.Disabled {
+			excludedDisabled++
+			continue
+		}
 		totalCredits += a.Credits
 		totalCreditsCap += a.CreditsTotal
 		totalCreditsUsed += a.CreditsUsed
@@ -416,6 +423,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"total_daily_credits_used": totalDailyCreditsUsed,
 		"urgent_48h_credits":       urgent48hCredits,
 		"urgent_72h_credits":       urgent72hCredits,
+		"excluded_disabled":        excludedDisabled,
 		"accounts":                 accounts,
 	})
 }
@@ -636,6 +644,7 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.cfg.Pool.Revive(uid)
+	p.invalidatePackagesCache()
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -648,6 +657,7 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.cfg.Pool.Disable(uid, "manual disable (panel)")
+	p.invalidatePackagesCache()
 	log.Printf("panel: disable uid=%s（人工禁用）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -793,6 +803,7 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	p.invalidatePackagesCache()
 	fileMsg := ""
 	if a.FilePath != "" {
 		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
@@ -961,7 +972,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	accts := p.cfg.Pool.List()
+	accts, excluded := p.activeAccountsForStats()
 	type row struct {
 		UID      string                   `json:"uid"`
 		Nickname string                   `json:"nickname"`
@@ -1006,7 +1017,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 
 	// 余额降序：多的在前，便于和少的对比。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Remain > out[j].Remain })
-	payload := map[string]any{"accounts": out, "cached": false}
+	payload := map[string]any{"accounts": out, "cached": false, "excluded_disabled": excluded}
 	// 只有全部账号都取到数据才缓存：把一次部分失败的结果固化 5 分钟会让页面一直显示缺数据。
 	allOK := true
 	for _, it := range out {
@@ -1016,7 +1027,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if allOK {
-		cachePayload := map[string]any{"accounts": out, "cached": true}
+		cachePayload := map[string]any{"accounts": out, "cached": true, "excluded_disabled": excluded}
 		p.storePackages(cachePayload, now)
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -1025,7 +1036,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 // fetchAndStorePackages 后台刷新积分构成（stale 返回路径专用）。
 // 只在全部账号都取到数据时才落缓存，语义与同步路径一致。
 func (p *Panel) fetchAndStorePackages() {
-	accts := p.cfg.Pool.List()
+	accts, excluded := p.activeAccountsForStats()
 	type row struct {
 		UID      string                   `json:"uid"`
 		Nickname string                   `json:"nickname"`
@@ -1070,7 +1081,38 @@ func (p *Panel) fetchAndStorePackages() {
 			return // 部分失败不缓存
 		}
 	}
-	p.storePackages(map[string]any{"accounts": out, "cached": true}, time.Now())
+	p.storePackages(map[string]any{"accounts": out, "cached": true, "excluded_disabled": excluded}, time.Now())
+}
+
+// activeAccountsForStats 返回参与积分构成/到期聚合的账号，以及被排除的已禁用数量。
+//
+// P2-1：已禁用账号（11140/12153 永久限制等）不再向上游打 CreditPackages 计费请求，
+// 既不浪费一轮上游调用，也避免积分构成页把不可花积分算进对比。Paused（暂停选号）
+// 照常保留——它只是不参与选号，保号任务与积分仍有效。
+func (p *Panel) activeAccountsForStats() ([]pool.Status, int) {
+	all := p.cfg.Pool.List()
+	out := make([]pool.Status, 0, len(all))
+	excluded := 0
+	for _, s := range all {
+		if s.Disabled {
+			excluded++
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, excluded
+}
+
+// invalidatePackagesCache 清积分构成缓存。
+//
+// 解冻/禁用/移除/新增账号都会改变「积分统计里算哪些账号」这一集合，而积分构成页
+// 有 5 分钟 TTL；不主动清会让页面在 TTL 内继续显示旧集合（已移除的号仍在、
+// 刚解冻的号不在）。stale-but-refresh 路径也会因此回旧数据，故必须显式失效。
+func (p *Panel) invalidatePackagesCache() {
+	p.packagesMu.Lock()
+	p.packagesCache = nil
+	p.packagesAt = time.Time{}
+	p.packagesMu.Unlock()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

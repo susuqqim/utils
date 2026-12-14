@@ -64,7 +64,7 @@ func (s *Scheduler) RunTravelNow(force ...bool) {
 			continue // D4 门控：global 无猫猫旅行体系，不发起任何上游调用
 		}
 		if !first {
-			time.Sleep(travelAccountDelay)
+			s.sleepAccountGap()
 		}
 		first = false
 		s.travelOne(a)
@@ -74,6 +74,9 @@ func (s *Scheduler) RunTravelNow(force ...bool) {
 // travelOne 单账号单趟状态机：查有无猫 + 查状态 + 最多一个动作，不轮询不等待。
 func (s *Scheduler) travelOne(a *auth.Auth) {
 	buddy, err := s.cfg.Upstream.BuddyInfo(a)
+	if err != nil && upstream.IsRefreshable401(err) && s.handleAuthRefresh401("travel", a, err, false) {
+		buddy, err = s.cfg.Upstream.BuddyInfo(a)
+	}
 	if err != nil {
 		log.Printf("travel %s: buddy-info: %v", logfmt.UID8(a.UID), err)
 		return
@@ -83,6 +86,9 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 		return
 	}
 	ts, err := s.cfg.Upstream.TravelStatus(a)
+	if err != nil && upstream.IsRefreshable401(err) && s.handleAuthRefresh401("travel", a, err, false) {
+		ts, err = s.cfg.Upstream.TravelStatus(a)
+	}
 	if err != nil {
 		log.Printf("travel %s: status: %v", logfmt.UID8(a.UID), err)
 		return

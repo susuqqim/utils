@@ -81,6 +81,74 @@ func (s *StickyCfg) UnmarshalJSON(b []byte) error {
 // 因此加载时按"未设置"处理（等同于空 = 不鉴权），并让控制台自动弹出首次初始化提示。
 const PlaceholderAPIKey = "CHANGE_ME_BEFORE_USE"
 
+// ScheduleConfig 是 config.schedule 段：内嵌 internal/config.Schedule（与 cmd/activity 共用
+// 既有排程定义），并追加保活提前续期窗口 / 定时任务随机抖动等仅 server 使用的配置项。
+type ScheduleConfig struct {
+	config.Schedule
+
+	// KeepaliveRenewBefore 定时保活提前续期窗口（默认 "168h"；"0"/"0s" = 显式关闭=全量刷新；
+	// 空串使用默认值）。仅刷即将在窗口内过期的账号，避免长有效期令牌每天无谓轮换。
+	KeepaliveRenewBefore string `json:"keepalive_renew_before"`
+	// TaskSlotJitter 定时整点到点后的随机延迟上限（默认 "5m"，上限 55m，"0"/"0s" 关闭）。
+	TaskSlotJitter string `json:"task_slot_jitter"`
+	// TaskAccountDelay 账号遍历间基础延迟（默认 "2s"，上限 60s，"0"/"0s" 关闭）。
+	TaskAccountDelay string `json:"task_account_delay"`
+	// TaskAccountJitter 账号遍历间随机抖动上限（默认 "3s"，上限 60s，"0"/"0s" 关闭）。
+	TaskAccountJitter string `json:"task_account_jitter"`
+
+	// 解析后时长（json:"-" 不参与序列化）。
+	KeepaliveRenewBeforeD time.Duration `json:"-"`
+	TaskSlotJitterD       time.Duration `json:"-"`
+	TaskAccountDelayD     time.Duration `json:"-"`
+	TaskAccountJitterD    time.Duration `json:"-"`
+}
+
+// normalizeTaskTiming 归一化并校验新增排程时长：空串回落默认值，"0"/"0s" 保留为显式关闭，
+// 非法/负值/超上限 fail fast。
+func (s *ScheduleConfig) normalizeTaskTiming() error {
+	if strings.TrimSpace(s.KeepaliveRenewBefore) == "" {
+		s.KeepaliveRenewBefore = "168h"
+	}
+	if strings.TrimSpace(s.TaskSlotJitter) == "" {
+		s.TaskSlotJitter = "5m"
+	}
+	if strings.TrimSpace(s.TaskAccountDelay) == "" {
+		s.TaskAccountDelay = "2s"
+	}
+	if strings.TrimSpace(s.TaskAccountJitter) == "" {
+		s.TaskAccountJitter = "3s"
+	}
+	var err error
+	if s.KeepaliveRenewBeforeD, err = parseNonNegDuration("schedule.keepalive_renew_before", s.KeepaliveRenewBefore, 0); err != nil {
+		return err
+	}
+	if s.TaskSlotJitterD, err = parseNonNegDuration("schedule.task_slot_jitter", s.TaskSlotJitter, 55*time.Minute); err != nil {
+		return err
+	}
+	if s.TaskAccountDelayD, err = parseNonNegDuration("schedule.task_account_delay", s.TaskAccountDelay, 60*time.Second); err != nil {
+		return err
+	}
+	if s.TaskAccountJitterD, err = parseNonNegDuration("schedule.task_account_jitter", s.TaskAccountJitter, 60*time.Second); err != nil {
+		return err
+	}
+	return nil
+}
+
+// parseNonNegDuration 解析时长字符串：非法/负值报错；max>0 时超过上限也报错。
+func parseNonNegDuration(field, raw string, max time.Duration) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", field, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s: %s 非法（不能为负）", field, raw)
+	}
+	if max > 0 && d > max {
+		return 0, fmt.Errorf("%s: %s 超过上限 %s", field, raw, max)
+	}
+	return d, nil
+}
+
 type Config struct {
 	Listen string `json:"listen"`  // ":7863"
 	APIKey string `json:"api_key"` // 空 = 不鉴权
@@ -128,7 +196,7 @@ type Config struct {
 		SoftRateMax string `json:"soft_rate_max"` // "2h"
 	} `json:"cooldown"`
 
-	Schedule config.Schedule `json:"schedule"`
+	Schedule ScheduleConfig `json:"schedule"`
 
 	Global struct {
 		// Enabled global realm 路由开关。缺省 true：Realm() 正常把 realm=global/
@@ -310,7 +378,17 @@ func Default() *Config {
 	c.Server.MaxBodyMB = 8 // 请求体上限默认 8MB
 	// 排程段默认值由 internal/config 集中维护（cmd/server 与 cmd/activity 共用，
 	// 消除 issue #49 的默认值漂移）。
-	c.Schedule = config.DefaultSchedule()
+	c.Schedule = ScheduleConfig{
+		Schedule:              config.DefaultSchedule(),
+		KeepaliveRenewBefore:  "168h",
+		KeepaliveRenewBeforeD: 168 * time.Hour,
+		TaskSlotJitter:        "5m",
+		TaskSlotJitterD:       5 * time.Minute,
+		TaskAccountDelay:      "2s",
+		TaskAccountDelayD:     2 * time.Second,
+		TaskAccountJitter:     "3s",
+		TaskAccountJitterD:    3 * time.Second,
+	}
 	c.Upstream.TimeoutSeconds = 120
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
 	c.Upstream.HeaderTimeoutSeconds = 0
@@ -501,6 +579,12 @@ func knownConfigKeys() map[string]bool {
 	walk = func(t reflect.Type, prefix string) {
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
+			// 匿名内嵌配置段（如 ScheduleConfig 内嵌 config.Schedule）：字段提升到外层 JSON 对象，
+			// 递归展开时沿用当前前缀。
+			if f.Anonymous && f.Type.Kind() == reflect.Struct {
+				walk(f.Type, prefix)
+				continue
+			}
 			tag := f.Tag.Get("json")
 			if tag == "" || tag == "-" {
 				continue
@@ -804,6 +888,9 @@ func (c *Config) normalize() error {
 	// 排程段归一（空数组回落默认、ActivityReportCount 归一、小时范围校验）
 	// 由 internal/config 统一实现，cmd/server 与 cmd/activity 共用同一份语义。
 	if err := c.Schedule.Normalize(); err != nil {
+		return err
+	}
+	if err := c.Schedule.normalizeTaskTiming(); err != nil {
 		return err
 	}
 	// 余额后台刷新：启用时 minutes<=0 回落默认 5；关闭时 interval 保持 0（不启动）。

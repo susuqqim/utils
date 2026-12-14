@@ -788,6 +788,10 @@ func streamContext(ctx context.Context, w http.ResponseWriter, r io.Reader, repe
 	synthIdx := 0
 	maxToolIdx := -1
 	var finishEmitted map[int]bool // nil = 修复层未启用（零分配）
+	// P1-2：孤立 DSML 闭合标签剥离后的空回复判定状态。
+	sawVisibleContent := false // 已产出非空白可见正文
+	sawToolCalls := false      // 已产出任意 tool_calls（含修复还原的）
+	emptyDSML := false         // 纯孤立闭合标签的残缺空回复
 
 	// writeSSE 原样写出一帧（data: 行 + 空行）并 flush：透传帧与标记修复展开出的
 	// 合成帧共用这一个出口，保证两条路径的写出字节形态完全一致。
@@ -894,11 +898,26 @@ func streamContext(ctx context.Context, w http.ResponseWriter, r io.Reader, repe
 			// 已做过一次 stop→tool_calls，但 remappedFinish 把上游**重复贴在数据帧上**的
 			// finish_reason 挪到收尾帧时会绕过那一次归一化，这里在最终写出前再兜一次。
 			promoteToolFinish(nf, toolCallsByChoice)
-			if frameFinishReason(nf) != "" {
-				if finishEmitted == nil {
-					finishEmitted = map[int]bool{}
+			if vis, tools := frameDeltaHasVisibleOutput(nf); vis || tools {
+				if vis {
+					sawVisibleContent = true
 				}
-				noteFinishedChoices(nf, finishEmitted)
+				if tools {
+					sawToolCalls = true
+				}
+			}
+			if fr := frameFinishReason(nf); fr != "" {
+				if fr == "stop" && repair.OrphanClose() > 0 && !sawVisibleContent && !sawToolCalls {
+					// 纯孤立 DSML 闭合标签的空回复：不向客户端发出正常 stop 收尾，
+					// 流尾改写为标准 SSE error 帧并返回 ErrEmptyDSMLReply。
+					emptyDSML = true
+					suppressFinishReason(nf)
+				} else {
+					if finishEmitted == nil {
+						finishEmitted = map[int]bool{}
+					}
+					noteFinishedChoices(nf, finishEmitted)
+				}
 			}
 		}
 		raw, err := json.Marshal(nf)
@@ -1058,6 +1077,21 @@ readLoop:
 			}
 		}
 	}
+	// P1-2 流尾判定：若剥离过孤立闭合标签且整条流既无可见非空白正文也无 tool_calls，
+	// 即使上游没给 finish_reason，也按残缺空回复处理。
+	if repairEnabled && repair.OrphanClose() > 0 {
+		if !emptyDSML && !sawVisibleContent && !sawToolCalls {
+			emptyDSML = true
+		}
+		log.Printf("WARN: [upstream] stream contained %d orphaned DSML closing tag(s) (stripped; visible_content=%v tool_calls=%v)",
+			repair.OrphanClose(), sawVisibleContent, sawToolCalls)
+	}
+	if emptyDSML {
+		// 不把任何收尾帧当作正常结束发出（纯孤立闭合标签无有效输出）。
+		for k := range pendingFinish {
+			delete(pendingFinish, k)
+		}
+	}
 	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
 	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
 	if validFrames == 0 {
@@ -1065,6 +1099,10 @@ readLoop:
 	} else if streamErr != nil {
 		// 中途读错误：下游只看到 [DONE] 会把截断当正常完成，这里补一个 error 帧。
 		if msg, merr := json.Marshal(streamErr.Error()); merr == nil {
+			_ = writeRaw(`{"error":{"message":` + string(msg) + `,"type":"upstream_error"}}`)
+		}
+	} else if emptyDSML {
+		if msg, merr := json.Marshal(ErrEmptyDSMLReply.Error()); merr == nil {
 			_ = writeRaw(`{"error":{"message":` + string(msg) + `,"type":"upstream_error"}}`)
 		}
 	} else if !sawDone {
@@ -1159,6 +1197,9 @@ readLoop:
 	}
 	if streamErr != nil {
 		return streamErr
+	}
+	if emptyDSML {
+		return ErrEmptyDSMLReply
 	}
 	return nil
 }
@@ -1315,7 +1356,42 @@ func promoteToolFinish(frame map[string]any, toolCallsByChoice map[int]bool) {
 	}
 }
 
-// markupCallFrame 以 src 帧为模板，构造一帧只带单个 delta.tool_calls 的 chunk。
+// frameDeltaHasVisibleOutput 报告归一化帧里是否含非空白可见正文或任意 tool_calls。
+func frameDeltaHasVisibleOutput(frame map[string]any) (visible, tools bool) {
+	chs, _ := frame["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		d, _ := c["delta"].(map[string]any)
+		if d == nil {
+			continue
+		}
+		if s, ok := d["content"].(string); ok && strings.TrimSpace(s) != "" {
+			visible = true
+		}
+		if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
+			tools = true
+		}
+	}
+	return visible, tools
+}
+
+// suppressFinishReason 把已归一化帧上所有 choice 的 finish_reason 置空，
+// 供纯孤立 DSML 闭合标签的空回复抑制正常 stop 收尾。
+func suppressFinishReason(frame map[string]any) {
+	chs, _ := frame["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		c["finish_reason"] = nil
+	}
+}
+
+// markupCallFrame 以 src 帧为模板，构造一帧只带单个 delta.tool_calls 的 chunk.
 // cidx 是该调用所属的 choice.index（正文是从哪个 choice 里还原出来的就归给哪个）。
 // id 不在这里写：交给 emitChunk 的 id 续传逻辑补齐（src 帧先写出，firstID 已就位）。
 func markupCallFrame(src map[string]any, cidx, idx int, call MarkupCall) map[string]any {

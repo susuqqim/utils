@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,15 @@ type Config struct {
 	// ActivityReportCount 每号每次活跃上报的条数：领猫前置需 5 次对话，
 	// 默认 5 条同一 conversationId 内多轮上报把 chat_5 刷满；0/缺省=1 兼容旧行为。
 	ActivityReportCount int
+
+	// KeepaliveRenewBefore 定时保活仅在 token 于该窗口内将过期时才刷新；0 = 全量刷新。
+	// 零值 Config（单测）保持 0 = 旧行为；生产由 config.schedule.keepalive_renew_before 注入。
+	KeepaliveRenewBefore time.Duration
+	// TaskSlotJitter 定时整点到点后的随机延迟上限（[0, d] 内均匀取值）；0 = 关闭。
+	TaskSlotJitter time.Duration
+	// TaskAccountDelay/TaskAccountJitter 账号遍历间的基础延迟与随机抖动；均 0 = 不 sleep。
+	TaskAccountDelay  time.Duration
+	TaskAccountJitter time.Duration
 
 	// CheckinDisabled 显式关闭签到排程（对应 config 的 schedule.checkin_enabled=false）。
 	// 禁用后不再有任何签到时点。旅行不再搭签到便车（已剥离为独立排程）。
@@ -186,6 +196,70 @@ func (s *Scheduler) SetIncludeDisabledInTasks(v bool) {
 	s.schedMu.Lock()
 	s.cfg.IncludeDisabledInTasks = v
 	s.schedMu.Unlock()
+}
+
+// SetTaskTiming 热更新保活续期窗口与定时任务抖动参数（面板保存配置后调用）。
+// 与 Reconfigure 分列，避免改变既有 14 参数签名。
+func (s *Scheduler) SetTaskTiming(keepaliveRenewBefore, taskSlotJitter, taskAccountDelay, taskAccountJitter time.Duration) {
+	if keepaliveRenewBefore < 0 {
+		keepaliveRenewBefore = 0
+	}
+	if taskSlotJitter < 0 {
+		taskSlotJitter = 0
+	}
+	if taskAccountDelay < 0 {
+		taskAccountDelay = 0
+	}
+	if taskAccountJitter < 0 {
+		taskAccountJitter = 0
+	}
+	s.schedMu.Lock()
+	s.cfg.KeepaliveRenewBefore = keepaliveRenewBefore
+	s.cfg.TaskSlotJitter = taskSlotJitter
+	s.cfg.TaskAccountDelay = taskAccountDelay
+	s.cfg.TaskAccountJitter = taskAccountJitter
+	s.schedMu.Unlock()
+	poke(s.rearmSchedule)
+}
+
+func (s *Scheduler) keepaliveRenewBefore() time.Duration {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.cfg.KeepaliveRenewBefore
+}
+
+func (s *Scheduler) taskSlotJitter() time.Duration {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.cfg.TaskSlotJitter
+}
+
+// randomDuration 返回 [0, max] 内的随机时长；max<=0 返回 0。
+func randomDuration(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	n := int64(max)
+	if n == int64(^uint64(0)>>1) {
+		return time.Duration(rand.Int63())
+	}
+	return time.Duration(rand.Int63n(n + 1))
+}
+
+// sleepAccountGap 账号遍历间限速：基础延迟 + [0, jitter] 随机抖动。
+// 零值配置下完全不 sleep，保证单测耗时不受影响。
+func (s *Scheduler) sleepAccountGap() {
+	s.schedMu.Lock()
+	delay := s.cfg.TaskAccountDelay
+	jitter := s.cfg.TaskAccountJitter
+	s.schedMu.Unlock()
+	d := delay
+	if jitter > 0 {
+		d += randomDuration(jitter)
+	}
+	if d > 0 {
+		time.Sleep(d)
+	}
 }
 
 // Reconfigure 热更新排程参数（面板保存配置后调用）：改时点/开关并通知运行中的循环重算。
@@ -487,6 +561,21 @@ func (s *Scheduler) runOnce(ctx context.Context) bool {
 	case slotRearm:
 		return false
 	case slotFired:
+		// 到点后叠加 [0, taskSlotJitter] 的可取消随机抖动，分散同刻多账号/多实例的请求峰值。
+		if j := s.taskSlotJitter(); j > 0 {
+			if wait := randomDuration(j); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return true
+				case <-s.rearmSchedule:
+					timer.Stop()
+					return false
+				case <-timer.C:
+				}
+			}
+		}
 		// 到点任务在排程时确定（不依赖唤醒时刻的小时数），迟到唤醒也不会漏跑。
 		for _, k := range kinds {
 			// dispatch 在本协程内**内联**跑签到/旅行/活跃/猫猫/余额同步（含上游 JSON 解析），
@@ -577,10 +666,8 @@ func (s *Scheduler) RunDailyChatGlobalNow(force ...bool) {
 				continue
 			}
 		}
-		// 按需刷新 token
-		if a.NeedsRefresh(checkinRefreshSkew) {
-			_ = s.cfg.Upstream.RefreshToken(a)
-		}
+		// 按需刷新 token（单飞 + 内部原子落盘，无需调用方重复写盘）
+		_ = s.cfg.Upstream.RefreshTokenIfNeeded(a, checkinRefreshSkew)
 		if err := s.cfg.Upstream.DailyChatGlobal(a); err != nil {
 			log.Printf("global daily chat %s: %v", logfmt.UID8(st.UID), err)
 		} else {
@@ -613,6 +700,7 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 	statuses := s.cfg.Pool.List()
 	out := make([]CheckinOutcome, 0, len(statuses))
 	var okN, alreadyN, failN, skipN int
+	first := true
 	for _, st := range statuses {
 		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname}
 		if st.Disabled && !s.includeDisabledInTasks() {
@@ -637,35 +725,53 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 			out = append(out, oc)
 			continue
 		}
+		if !first {
+			s.sleepAccountGap()
+		}
+		first = false
+
 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
-		if a.NeedsRefresh(checkinRefreshSkew) {
-			if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-				log.Printf("checkin %s refresh: %v", logfmt.UID8(st.UID), err)
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					if s.cfg.Pool.NoteSessionDead(st.UID) {
-						log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.UID8(st.UID), pool.SessionDeadThreshold())
-					}
+		// RefreshTokenIfNeeded 为单飞调用，且成功时内部已完成 BackfillRealm + SaveAtomic。
+		if err := s.cfg.Upstream.RefreshTokenIfNeeded(a, checkinRefreshSkew); err != nil {
+			log.Printf("checkin %s refresh: %v", logfmt.UID8(st.UID), err)
+			var ue *upstream.Error
+			if upstream.IsSessionRevoked(err) {
+				if !st.Disabled {
+					s.cfg.Pool.Disable(st.UID, "session revoked (re-login required)")
+					log.Printf("WARN: checkin %s: 会话/令牌已被上游吊销，已禁用（需重新登录）", logfmt.UID8(st.UID))
 				}
-				// 刷新只是"提前补票"：token 若仍有效，继续照常签到（否则刷新接口抖动
-				// 会让本可成功的签到被白白跳过）；真正过期才判定失败。
-				if a.NeedsRefresh(0) {
-					oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
-					failN++
-					out = append(out, oc)
-					continue
+			} else if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+				if s.cfg.Pool.NoteSessionDead(st.UID) {
+					log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.UID8(st.UID), pool.SessionDeadThreshold())
 				}
-			} else {
-				a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-				if err := a.SaveAtomic(); err != nil {
-					// 刷新成功但落盘失败：重启会用旧 token，必须暴露。
-					log.Printf("checkin %s save: %v", logfmt.UID8(st.UID), err)
-				}
+			}
+			// 刷新只是"提前补票"：token 若仍有效，继续照常签到（否则刷新接口抖动
+			// 会让本可成功的签到被白白跳过）；真正过期才判定失败。
+			if a.NeedsRefresh(0) {
+				oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
+				failN++
+				out = append(out, oc)
+				continue
 			}
 		}
 
 		// 国内版（CN Realm）：标准计费中心每日签到
-		if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+		err := s.cfg.Upstream.DailyCheckin(a)
+		if err != nil && upstream.IsRefreshable401(err) {
+			if s.handleAuthRefresh401("checkin", a, err, st.Disabled) {
+				err = s.cfg.Upstream.DailyCheckin(a)
+			} else {
+				// 401 自愈失败（NoteSessionDead / Disable 已由 handleAuthRefresh401 记录）
+				// 时，同一轮**不再追打 UserResource**：既省一次注定 401 的上游请求，
+				// 也避免把 NoteSessionDead 重复记成 2 次（第十一轮审计 P2）。
+				log.Printf("checkin %s: 401 自愈失败，跳过本轮 user-resource: %v", logfmt.UID8(st.UID), err)
+				oc.Status, oc.Detail = CheckinFail, err.Error()
+				failN++
+				out = append(out, oc)
+				continue
+			}
+		}
+		if err != nil {
 			if upstream.IsAlreadyCheckin(err) {
 				// "今天已签到"是幂等成功，不是错误：不填 detail，免得回执里
 				// 出现一整段 400 报文、被误读成签到失败。
@@ -688,6 +794,11 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 			oc.Status = CheckinOK
 		}
 		remain, total, err := s.cfg.Upstream.UserResource(a)
+		if err != nil && upstream.IsRefreshable401(err) {
+			if s.handleAuthRefresh401("checkin", a, err, st.Disabled) {
+				remain, total, err = s.cfg.Upstream.UserResource(a)
+			}
+		}
 		if err != nil {
 			log.Printf("user-resource %s: %v", logfmt.UID8(st.UID), err)
 			// **不得用"余额查询失败"覆盖签到结论**（第十轮审计 F7）：签到若已成功/已签，
@@ -829,6 +940,8 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 	if !isForce && s.isKeepaliveDisabled() {
 		return
 	}
+	renewBefore := s.keepaliveRenewBefore()
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		// 手动触发（force）覆盖禁用号；定时排程按开关（include_disabled_in_tasks）决定。
 		if st.Disabled && !isForce && !s.includeDisabledInTasks() {
@@ -841,6 +954,17 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 		if s.penalized(st.UID) { // 限流/风控期内不刷 token（刷新失败会累计 session dead 误杀号）
 			continue
 		}
+		// 提前续期窗口：定时保活只刷即将过期的账号（避免 30 天有效期令牌每天无谓轮换）；
+		// 手动 force 或 renewBefore==0 时仍然全量刷新。
+		if !isForce && renewBefore > 0 {
+			if exp := a.ExpiresAtValue(); exp > 0 && !a.NeedsRefresh(renewBefore) {
+				continue
+			}
+		}
+		if !first {
+			s.sleepAccountGap()
+		}
+		first = false
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.UID8(st.UID), err)
 			var ue *upstream.Error
@@ -848,27 +972,48 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 			// 误导日志 —— NoteSessionDead 会**无条件**覆盖 e.reason="12153 session dead"，
 			// 把该号原本的禁用原因（运维手工禁用 / 11140 风控等）抹掉（审查 D 的 P1-2）。
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
-				// 【防误杀】RT 已死但 AT 仍在有效期内 ⇒ 对话此刻仍可用，只是无法续期。
-				// 此时标记"不可续期"并跳过，绝不能累计 12153 把健康号禁用。
-				// 但若聊天侧已实证 401（SessionDeadFails > 0），说明 AT 实际也不可用，
+				// 【防误杀】RT 已死但 AT 仍在有效期内 ⇒ 不再盲信本地 expires_at，
+				// 用 AT 做一次轻量探活实证 AT 是否仍可用：可用 → 标不可续期不杀号；
+				// 实证吊销/失效 → 直接禁用；瞬时网络/5xx/429 → 保守降级为不可续期。
+				// 若聊天侧已实证 401（SessionDeadFails > 0），说明 AT 实际也不可用，
 				// 必须继续走计数/禁用路径，不能拿"AT 未过期"当免死金牌。
 				if upstream.SessionDeadButUsable(a) && s.cfg.Pool.SessionDeadFails(st.UID) == 0 {
+					_, _, perr := s.cfg.Upstream.UserResource(a)
+					if perr == nil {
+						s.cfg.Pool.MarkRenewDead(st.UID)
+						log.Printf("INFO: keepalive %s: refresh token 已失效但 access token 实测仍可用，标记不可续期（对话仍可用）",
+							logfmt.UID8(st.UID))
+						continue
+					}
+					var pue *upstream.Error
+					if upstream.IsSessionRevoked(perr) || (errors.As(perr, &pue) && (pue.Kind == upstream.ErrAuthInvalid || pue.Kind == upstream.ErrSessionDead)) {
+						s.cfg.Pool.Disable(st.UID, "session revoked (re-login required)")
+						log.Printf("WARN: keepalive %s: access token 探活实证已吊销/失效，已禁用（需重新登录）: %v",
+							logfmt.UID8(st.UID), perr)
+						continue
+					}
 					s.cfg.Pool.MarkRenewDead(st.UID)
-					log.Printf("INFO: keepalive %s: refresh token 已失效但 access token 仍有效，本轮跳过（对话仍可用）",
-						logfmt.UID8(st.UID))
+					log.Printf("INFO: keepalive %s: refresh token 已失效，AT 探活遇瞬时错误（保守降级为不可续期）: %v",
+						logfmt.UID8(st.UID), perr)
+					continue
+				}
+				if upstream.IsSessionRevoked(err) {
+					s.cfg.Pool.Disable(st.UID, "session revoked (re-login required)")
+					log.Printf("WARN: keepalive %s: 会话/令牌已被上游吊销，已禁用（需重新登录）", logfmt.UID8(st.UID))
 					continue
 				}
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
 					log.Printf("WARN: keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.UID8(st.UID), pool.SessionDeadThreshold())
 				}
+				continue
+			}
+			if upstream.IsSessionRevoked(err) && !st.Disabled {
+				s.cfg.Pool.Disable(st.UID, "session revoked (re-login required)")
+				log.Printf("WARN: keepalive %s: 会话/令牌已被上游吊销，已禁用（需重新登录）", logfmt.UID8(st.UID))
 			}
 			continue
 		}
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		a.BackfillRealm()                   // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.UID8(st.UID), err)
-		}
 	}
 }
 
@@ -904,38 +1049,14 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			defer wg.Done()
 			defer func() { <-sem }() // panic 也要归还信号量（gosafe 兜住 panic 后仍会执行 defer）
 			detail, err := s.cfg.Upstream.ResourceDetail(a)
-			if err != nil {
+			if err != nil && upstream.IsRefreshable401(err) {
 				// 【按需刷新】401（invalid_token / 边缘网关页）不代表账号真死：
-				// 先刷新一次 token 再重试同一请求，只有刷新也失败才进入惩罚逻辑。
-				// 不做这一步时，AT 被上游提前判无效的号会在每个余额周期都记一次失败，
-				// 既不恢复也让面板积分永久陈旧。
-				if upstream.IsRefreshable401(err) && a.RefreshTokenValue() != "" {
-					rerr := s.cfg.Upstream.RefreshAfter401(a)
-					if rerr == nil {
-						s.cfg.Pool.ClearSessionDead(uid) // 刷新成功：12153 误判计数一并清
-						detail, err = s.cfg.Upstream.ResourceDetail(a)
-					} else {
-						var rue *upstream.Error
-						if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
-							// RT 也救不回：AT 若仍未过期则「不可续期」，提示而不杀号；
-							// 否则（AT 已过期 / 聊天侧已实证 401）走连续计数禁用。
-							if upstream.SessionDeadButUsable(a) && s.cfg.Pool.SessionDeadFails(uid) == 0 {
-								s.cfg.Pool.MarkRenewDead(uid)
-								log.Printf("INFO: balance %s: refresh token 已失效但 access token 仍有效，标记不可续期（不罚号）",
-									logfmt.Label(uid, a.Nickname))
-							} else if !st.Disabled {
-								if s.cfg.Pool.NoteSessionDead(uid) {
-									log.Printf("WARN: balance %s: 连续 %d 次 12153 session dead — 禁用",
-										logfmt.Label(uid, a.Nickname), pool.SessionDeadThreshold())
-								}
-							}
-						} else {
-							log.Printf("balance %s: refresh after 401: %v", logfmt.Label(uid, a.Nickname), rerr)
-							s.notePenalty(uid, rerr)
-						}
-						return
-					}
+				// 先刷新一次 token 再重试同一请求；刷新/认证失败由统一辅助处理，
+				// 已实证 401 不再走「AT 仍可用」免死金牌误判，直接返回。
+				if !s.handleAuthRefresh401("balance", a, err, st.Disabled) {
+					return
 				}
+				detail, err = s.cfg.Upstream.ResourceDetail(a)
 			}
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
@@ -1021,6 +1142,41 @@ func (s *Scheduler) UnlockCheckin() { s.checkinMu.Unlock() }
 // 惩罚期（不落盘：惩罚是"当下别打"，重启后重新试一次即可，落盘反而会让一次误判
 // 长期生效）。
 // ---------------------------------------------------------------------------
+
+// handleAuthRefresh401 统一处理「上游 401 后按需刷新 → 重试一次」的自愈链路：
+//   - origErr 非可刷新 401 / 无 RT → false；
+//   - 刷新成功 → 清 session dead 计数并返回 true（调用方立即重试 1 次）；
+//   - 刷新失败：会话被吊销 → 立即禁用；12153/授权失效 → 连续计数；其余 → 记日志+惩罚期。
+func (s *Scheduler) handleAuthRefresh401(tag string, a *auth.Auth, origErr error, disabled bool) (refreshed bool) {
+	if a == nil || !upstream.IsRefreshable401(origErr) || a.RefreshTokenValue() == "" {
+		return false
+	}
+	rerr := s.cfg.Upstream.RefreshAfter401(a)
+	if rerr == nil {
+		s.cfg.Pool.ClearSessionDead(a.UID)
+		return true
+	}
+	uid := a.UID
+	label := logfmt.Label(uid, a.Nickname)
+	var rue *upstream.Error
+	switch {
+	case upstream.IsSessionRevoked(origErr) || upstream.IsSessionRevoked(rerr):
+		if !disabled {
+			s.cfg.Pool.Disable(uid, "session revoked (re-login required)")
+			log.Printf("WARN: %s %s: 会话/令牌已被上游吊销，已禁用（需重新登录）: %v", tag, label, rerr)
+		}
+	case errors.As(rerr, &rue) && (rue.Kind == upstream.ErrSessionDead || rue.Kind == upstream.ErrAuthInvalid):
+		if !disabled {
+			if s.cfg.Pool.NoteSessionDead(uid) {
+				log.Printf("WARN: %s %s: 连续 %d 次 12153/授权失效 — 禁用", tag, label, pool.SessionDeadThreshold())
+			}
+		}
+	default:
+		log.Printf("%s %s: refresh after 401: %v", tag, label, rerr)
+		s.notePenalty(uid, rerr)
+	}
+	return false
+}
 
 // upstreamAccountPenalty 把上游错误翻译成"该账号应暂停多久"。
 func upstreamAccountPenalty(err error) (time.Duration, string) {

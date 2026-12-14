@@ -1,11 +1,12 @@
 // dsml_orphan_test.go 覆盖「缺 calls 包裹的裸 invoke」纯观测打点（MarkupRepair.orphan）。
 //
-// 处置口径是**只数不改**：裸 invoke 没有 markupOpen/markupClose 包裹，修复层无法把它
-// 还原成 tool_calls，字节必须逐字原样透出；新增的只有 Orphan() 计数，供 handler 打
-// 一行 WARN 观测发生率（此前这类泄漏在 seen/converted 里都是 0，完全不可见）。
+// 处置口径：裸 invoke 没有 markupOpen/markupClose 包裹，修复层无法把它还原成 tool_calls；
+// 正文按原样透出（Orphan() 计数供 handler 打 WARN）。**新规格 P1-2**：块外孤立 DSML
+// 闭合标签（单/双竖线 parameter/invoke/calls）会被剥离，因此夹具里裸 invoke 自带的
+// 闭合标签不再逐字保留；块内（被拒绝的包裹）闭合标签仍由原文回吐路径逐字保留。
 //
 // 每个用例都顺带验证两条不变量：
-//   - 透出字节与输入逐字相同（除被成功转换的完整块外，一个字节都不动）；
+//   - 除被成功转换的完整块与块外孤立闭合标签外，透出字节与输入逐字相同；
 //   - 每个字节最多只出现在一次 Feed/Flush 的计数里 → 绝不双计（跨分片的头可能漏计）。
 package upstream
 
@@ -25,6 +26,12 @@ func feedAll(r *MarkupRepair, chunks []string) (string, []MarkupCall) {
 	}
 	sb.WriteString(r.Flush())
 	return sb.String(), calls
+}
+
+// stripOrphanClosesForOrphanTest 计算「块外孤立闭合标签被剥离」后的预期正文。
+// 仅供本文件里含裸 invoke 夹具的整段/分片断言使用（块内闭合标签不在此列）。
+func stripOrphanClosesForOrphanTest(s string) string {
+	return strings.NewReplacer(markupParamClose, "", markupInvokeClose, "").Replace(s)
 }
 
 // --- 纯裸 invoke 计数 -------------------------------------------------------
@@ -66,8 +73,8 @@ func TestMarkupOrphanCountsBareInvokes(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := NewMarkupRepair(testTools, false)
 			out, calls := feedAll(r, []string{c.text})
-			if out != c.text {
-				t.Fatalf("裸 invoke 必须逐字原样透出\n得到: %q\n期望: %q", out, c.text)
+			if wantOut := stripOrphanClosesForOrphanTest(c.text); out != wantOut {
+				t.Fatalf("裸 invoke 除块外孤立闭合标签外必须原样透出\n得到: %q\n期望: %q", out, wantOut)
 			}
 			if len(calls) != 0 {
 				t.Fatalf("裸 invoke 不该被还原成 tool_calls，得到 %d 个", len(calls))
@@ -109,20 +116,22 @@ func TestMarkupOrphanNotCountedForRejectedBlock(t *testing.T) {
 	// 工具名不在声明名单里 → 整块判定不通过、原文回吐。块内虽有 invoke 头，也不算
 	// 孤儿（它归 rejected 台账）；后面再跟一条真裸 invoke，只能计 1，不能重复计。
 	rejected := mkBlock(mkInvoke("danger_tool", mkParam("cmd", "rm -rf /")))
+	bare := mkInvoke("exec_command", mkParam("cmd", "ls"))
 	cases := []struct {
-		name string
-		text string
-		want int
+		name    string
+		text    string
+		wantOut string
+		want    int
 	}{
-		{"只有被拒绝的包裹", "前言\n" + rejected + "\n后记", 0},
-		{"被拒绝的包裹 + 一条裸 invoke", rejected + "\n" + mkInvoke("exec_command", mkParam("cmd", "ls")), 1},
+		{"只有被拒绝的包裹", "前言\n" + rejected + "\n后记", "前言\n" + rejected + "\n后记", 0},
+		{"被拒绝的包裹 + 一条裸 invoke", rejected + "\n" + bare, rejected + "\n" + stripOrphanClosesForOrphanTest(bare), 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := NewMarkupRepair(testTools, false)
 			out, calls := feedAll(r, []string{c.text})
-			if out != c.text {
-				t.Fatalf("被拒绝的块必须逐字回吐\n得到: %q\n期望: %q", out, c.text)
+			if out != c.wantOut {
+				t.Fatalf("被拒绝的块必须逐字回吐（块外孤立闭合标签剥离）\n得到: %q\n期望: %q", out, c.wantOut)
 			}
 			if len(calls) != 0 {
 				t.Fatalf("被拒绝的块不该还原出调用，得到 %d 个", len(calls))
@@ -173,12 +182,13 @@ func TestMarkupOrphanCountedAcrossChunksWithoutDoubleCount(t *testing.T) {
 		"我先看下：\n" + prefix,
 		mkInvoke("exec_command", mkParam("cmd", "ls -la")) + "\n完",
 	}
-	want := strings.Join(chunks, "")
+	input := strings.Join(chunks, "")
+	wantOut := stripOrphanClosesForOrphanTest(input)
 
 	r := NewMarkupRepair(testTools, false)
 	out, calls := feedAll(r, chunks)
-	if out != want {
-		t.Fatalf("分片透出必须与整段一致\n得到: %q\n期望: %q", out, want)
+	if out != wantOut {
+		t.Fatalf("分片透出必须与整段一致\n得到: %q\n期望: %q", out, wantOut)
 	}
 	if len(calls) != 0 {
 		t.Fatalf("不该还原出调用，得到 %d 个", len(calls))
@@ -189,7 +199,7 @@ func TestMarkupOrphanCountedAcrossChunksWithoutDoubleCount(t *testing.T) {
 
 	// 反证：同一条裸 invoke 在单分片里也是 1，与分片方式无关（此处分片点落在安全处）。
 	one := NewMarkupRepair(testTools, false)
-	feedAll(one, []string{want})
+	feedAll(one, []string{input})
 	if got := one.Orphan(); got != 1 {
 		t.Fatalf("单分片应同样计 1，得到 %d", got)
 	}
@@ -205,8 +215,8 @@ func TestMarkupOrphanSplitHeaderUnderCountsNotDoubleCounts(t *testing.T) {
 
 	r := NewMarkupRepair(testTools, false)
 	out, calls := feedAll(r, chunks)
-	if out != full {
-		t.Fatalf("切在头内部也必须逐字透出\n得到: %q\n期望: %q", out, full)
+	if wantOut := stripOrphanClosesForOrphanTest(full); out != wantOut {
+		t.Fatalf("切在头内部也必须逐字透出（块外孤立闭合标签剥离）\n得到: %q\n期望: %q", out, wantOut)
 	}
 	if len(calls) != 0 {
 		t.Fatalf("不该还原出调用，得到 %d 个", len(calls))
@@ -294,8 +304,8 @@ func TestMarkupOrphanNonStreamAggregated(t *testing.T) {
 				}
 				return
 			}
-			if got, _ := msg["content"].(string); got != c.content {
-				t.Fatalf("裸 invoke 的 content 必须原样保留\n得到: %q\n期望: %q", got, c.content)
+			if got, _ := msg["content"].(string); got != stripOrphanClosesForOrphanTest(c.content) {
+				t.Fatalf("裸 invoke 的 content 除块外孤立闭合标签外必须原样保留\n得到: %q\n期望: %q", got, stripOrphanClosesForOrphanTest(c.content))
 			}
 		})
 	}

@@ -26,6 +26,12 @@ func TestConfigExampleCoversAllKeys(t *testing.T) {
 	walk = func(rt reflect.Type, prefix string, out map[string]bool) {
 		for i := 0; i < rt.NumField(); i++ {
 			f := rt.Field(i)
+			// 匿名内嵌配置段（如 cmd/server.ScheduleConfig 内嵌 config.Schedule）：字段提升到
+			// 外层 JSON 对象，必须沿用当前前缀递归，否则整个 schedule.* 叶子键会漏检。
+			if f.Anonymous && f.Type.Kind() == reflect.Struct {
+				walk(f.Type, prefix, out)
+				continue
+			}
 			tag := strings.Split(f.Tag.Get("json"), ",")[0]
 			if tag == "" || tag == "-" {
 				continue

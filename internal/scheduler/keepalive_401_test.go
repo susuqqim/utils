@@ -47,10 +47,18 @@ func TestRunKeepaliveForceCoversDisabled(t *testing.T) {
 	}
 }
 
-// TestKeepaliveRenewDeadSkipsHealthyAccount RT 返 12153 但 AT 仍有效、且聊天侧
-// 从未实证 401（SessionDeadFails==0）→ 只标不可续期，不禁用、不累计。
+// TestKeepaliveRenewDeadSkipsHealthyAccount RT 返 12153 但 AT 实测仍有效（探活成功）、
+// 且聊天侧从未实证 401（SessionDeadFails==0）→ 只标不可续期，不禁用、不累计。
+//
+// P0-2 起「AT 是否真能用」不再只看本地 expires_at：12153 后会用 UserResource 探活实证。
+// 本用例的 mock 必须让探活端点成功（只把 /token/refresh 打成 12153），否则探活 401 会
+// 按新规格直接禁用（那属于另一条路径，见 p0_auth_and_jitter_test.go）。
 func TestKeepaliveRenewDeadSkipsHealthyAccount(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/get-user-resource") {
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":640,"CycleCapacityUsed":360}]}}}}`))
+			return
+		}
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
 	}))
@@ -159,9 +167,13 @@ func TestBalanceRefreshRefreshesOn401(t *testing.T) {
 	}
 }
 
-// TestBalanceRefreshRenewDeadNotPenalized 余额接口 401 且刷新返 12153，但 AT 仍未过期
-// 且聊天侧未实证 401 → 标不可续期、不罚号（等价于保活侧防误杀）。
-func TestBalanceRefreshRenewDeadNotPenalized(t *testing.T) {
+// TestBalanceRefreshSessionDeadCountsInsteadOfExempt 余额接口 401 且刷新返 12153，
+// 但 AT 仍未过期、聊天侧也未实证 401。
+//
+// P0-2 新规格：余额路径**不再**用 SessionDeadButUsable 做「AT 仍可用」豁免
+// （余额接口本身已实证 401 ⇒ AT 对该通道不可用），改为走 NoteSessionDead 连续计数：
+// 单次不杀号（阈值 3），拿不到定论时既不禁用也不假装可续期。
+func TestBalanceRefreshSessionDeadCountsInsteadOfExempt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/token/refresh"):
@@ -188,12 +200,12 @@ func TestBalanceRefreshRenewDeadNotPenalized(t *testing.T) {
 
 	st, _ := p.Status("u1")
 	if st.Disabled {
-		t.Fatalf("AT 仍有效的号不得因余额 401 被禁用: %+v", st)
+		t.Fatalf("单次 12153 不得直接禁用（阈值 3）: %+v", st)
 	}
-	if !st.RenewDead {
-		t.Fatalf("应标记不可续期: %+v", st)
+	if st.RenewDead {
+		t.Fatalf("余额路径已实证 401，不应再标「AT 仍可用/不可续期」: %+v", st)
 	}
-	if got := p.SessionDeadFails("u1"); got != 0 {
-		t.Fatalf("SessionDeadFails=%d want 0", got)
+	if got := p.SessionDeadFails("u1"); got != 1 {
+		t.Fatalf("SessionDeadFails=%d want 1（走 NoteSessionDead 连续计数）", got)
 	}
 }

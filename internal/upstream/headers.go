@@ -15,20 +15,24 @@ const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
 	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop **CN** 分发包版本
 	// （/tmp/wb-ua-fp/step1-fingerprint.md §1.2：WORKBUDDY_CLIENT_VERSION = 桌面端
-	// package.json version，即分发包自身版本）。5.11.3 = 2026-11 官方国内版当前版。
-	// global 账号不用这个值，见 defaultClientVersionGlobal / clientVersionFor。
-	// config upstream.client_version 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.11.3"
+	// package.json version，即分发包自身版本）。5.13.1 = 2026-12 官方国内版最新版
+	// （5.13.1.46203104）。global 账号不用这个值，见 defaultClientVersionGlobal /
+	// clientVersionFor。config upstream.client_version 可覆盖（空 = 内置默认）。
+	defaultClientVersion = "5.13.1"
 	// defaultClientVersionGlobal 国际版（realm=global）桌面端版本段。官方全球包与
-	// 国内包分开发版、版本号不齐（国际版 5.11.7 领先国内 5.11.3），UA 里的
+	// 国内包分开发版、版本号不齐（国际版 5.12.4 稍落后国内 5.13.1），UA 里的
 	// `WorkBuddy/<ver>` 与 `WorkBuddy AI/<ver>` 两段都用它。
-	defaultClientVersionGlobal = "5.11.7"
+	defaultClientVersionGlobal = "5.12.4"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐官方内置 CLI
 	// （step1 §1.4：cli/package.json publishConfig.customPackage version
-	// → resolveBundledCliUserAgent() 返回 CLI/<ver>）。CN/global 共用同一内置 CLI
-	// 版本（5.11.3 / 5.11.7 两个桌面包内嵌的 CLI 均为 2.176.0）。config
-	// upstream.cli_version 可覆盖（空 = 内置默认）。
-	defaultCliVersion = "2.176.0"
+	// → resolveBundledCliUserAgent() 返回 CLI/<ver>）。2.185.0 = 国内版 5.13.1
+	// 内置 CLI 版本；config upstream.cli_version 可覆盖（空 = 内置默认）。
+	defaultCliVersion = "2.185.0"
+	// defaultCliVersionGlobal 国际版内置 CLI 版本（国际版 5.12.4 内置 CLI 2.181.0）。
+	defaultCliVersionGlobal = "2.181.0"
+	// defaultStainlessPackageVersion 官方对话请求携带的 OpenAI Node SDK
+	// X-Stainless-Package-Version 版本（CN 与 Global 对话路径均注入）。
+	defaultStainlessPackageVersion = "7.39.0"
 
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
@@ -114,8 +118,8 @@ func (c *Client) globalBillingDomain(a *auth.Auth) string {
 
 // clientVersionFor 生效的 WorkBuddy 客户端版本（按账号域自适应）：
 //  1. Client.ClientVersion 非空 → 用户显式覆盖，CN/global 同值（用户自己对齐了某个版本）；
-//  2. 账号为 global → defaultClientVersionGlobal（5.11.7，国际版桌面包版本）；
-//  3. 其它（CN / a == nil）→ defaultClientVersion（5.11.3，国内版桌面包版本）。
+//  2. 账号为 global → defaultClientVersionGlobal（5.12.4，国际版桌面包版本）；
+//  3. 其它（CN / a == nil）→ defaultClientVersion（5.13.1，国内版桌面包版本）。
 //
 // 为什么按域分流：官方国内版与国际版是两条独立发版线，版本号不齐。用国际版版本号
 // 冒充国内客户端（或反之）会让 UA 与账号所属渠道对不上，是上游风控的噪音源。
@@ -134,12 +138,23 @@ func (c *Client) clientVersion() string {
 	return c.clientVersionFor(nil)
 }
 
-// cliVersion 生效的 CLI 版本：Client.CliVersion 非空则取之，否则内置默认 defaultCliVersion。
-func (c *Client) cliVersion() string {
+// cliVersionFor 生效的 CLI 版本（按账号域自适应）：
+//  1. Client.CliVersion 非空 → 用户显式覆盖，CN/global 同值；
+//  2. 账号为 global → defaultCliVersionGlobal（2.181.0，国际版 5.12.4 内置 CLI）；
+//  3. 其它（CN / a == nil）→ defaultCliVersion（2.185.0，国内版 5.13.1 内置 CLI）。
+func (c *Client) cliVersionFor(a *auth.Auth) string {
 	if c != nil && c.CliVersion != "" {
 		return c.CliVersion
 	}
+	if a != nil && a.IsGlobal() {
+		return defaultCliVersionGlobal
+	}
 	return defaultCliVersion
+}
+
+// cliVersion 无账号上下文的 CLI 版本（CN 形态，零回归兼容既有调用/测试）。
+func (c *Client) cliVersion() string {
+	return c.cliVersionFor(nil)
 }
 
 // defaultWorkBuddyUAFor 组装默认客户端出站 UA（官方桌面端 RestOperations 层形状）：
@@ -148,7 +163,8 @@ func (c *Client) cliVersion() string {
 // 平台段（第二段）品牌按 realm 切换——CN 用 applicationName 同值 `WorkBuddy`，
 // global 用官方国际版 productName `WorkBuddy AI`（intl 项目逆向证据
 // ANALYSIS-global-chat-solutions.md：`WorkBuddy/<v> WorkBuddy AI/<v> CLI/<v>`）。
-// 版本段同样按 realm 取：CN → 5.11.3，global → 5.11.7（见 clientVersionFor）。
+// 版本段同样按 realm 取：CN → 5.13.1/CLI 2.185.0，global → 5.12.4/CLI 2.181.0
+// （见 clientVersionFor / cliVersionFor）。
 // global 账号送错平台段（`WorkBuddy` 非 `WorkBuddy AI`）可能触发上游 403 code 11140
 // "request illegal" 风控。官方无任何 UA 随机化（step1 §4），故默认确定性。
 // realm 判定委托 auth.Realm()（含全局开关逃生门）。
@@ -158,7 +174,7 @@ func (c *Client) defaultWorkBuddyUAFor(a *auth.Auth) string {
 	if a != nil && a.IsGlobal() {
 		platform = "WorkBuddy AI"
 	}
-	return "WorkBuddy/" + v + " " + platform + "/" + v + " CLI/" + c.cliVersion()
+	return "WorkBuddy/" + v + " " + platform + "/" + v + " CLI/" + c.cliVersionFor(a)
 }
 
 // defaultWorkBuddyUA 返回 CN 形态的默认 UA（默认账号形态即 CN，零回归兼容既有调用/测试）。
@@ -328,6 +344,14 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	c.CommonHeaders(req, a)
 	// chat 流式 Accept 覆盖 CommonHeaders 的非流式默认（D6）。
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	// 官方 OpenAI Node SDK 版本（CN 与 Global 对话请求均注入）。
+	req.Header.Set("X-Stainless-Package-Version", defaultStainlessPackageVersion)
+	// X-Agent-Core 仅 CN 账号注入（对齐国内版 5.13.1）；国际版 5.12.4 暂未引入，不发。
+	// 与 UA/Origin/Accept-Language 同口径按 a.IsGlobal() 分流（不依赖 GlobalEnabled 开关），
+	// 避免零值 Client + global 账号出现国际版 UA 却带 CN 指纹头的混搭。
+	if a == nil || !a.IsGlobal() {
+		req.Header.Set("X-Agent-Core", "agent-cli")
+	}
 	if at := a.AccessTokenValue(); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)
 	} else {
@@ -439,7 +463,7 @@ func validTraceID(s string) bool {
 //
 // B 段对齐官方白名单头组（application-manifest.js:27590-27601）：X-IDE-* 四头齐全且
 // 取值跟随 ClientName（X-IDE-Name/Type/Product = WorkBuddy），X-IDE-Version = 客户端
-// 版本段（按域取 CN 5.11.3 / global 5.11.7，config client_version 可覆盖）。
+// 版本段（按域取 CN 5.13.1 / global 5.12.4，config client_version 可覆盖）。
 // 与官方 banner 头组完全同形。
 func (c *Client) injectAttribution(req *http.Request, a *auth.Auth) {
 	// 优先级（2026-10-21 上游收紧渠道校验后重排）：
@@ -447,7 +471,7 @@ func (c *Client) injectAttribution(req *http.Request, a *auth.Auth) {
 	//   ② client_name 显式覆盖（历史配置项，用户自己填的品牌）；
 	//   ③ **默认 = 与默认 UA 自洽的 WB 形态**。
 	//
-	// ③ 为什么必须自洽：默认 UA 已经是 `WorkBuddy/5.11.3 …`（自称桌面端），
+	// ③ 为什么必须自洽：默认 UA 已经是 `WorkBuddy/5.13.1 …`（自称桌面端），
 	// 而旧默认头组只发 `X-Product: SaaS` 且不发任何 X-IDE-* ⇒ "UA 说自己是
 	// WorkBuddy 桌面端、头却说自己是 SaaS、且没有 IDE 标识"这种**混搭形态**
 	// 正是上游 11128 渠道校验的可疑触发点。默认改成全套 WorkBuddy 后，
@@ -476,7 +500,7 @@ func (c *Client) injectAttribution(req *http.Request, a *auth.Auth) {
 //
 // X-IDE-Version：预设未显式给出时，跟随客户端的版本段（wb / cli 预设），
 // 与官方头组的形状一致（X-IDE-Version == UA 里的版本号）；版本段按账号域取
-// （CN 5.11.3 / global 5.11.7，见 clientVersionFor）。
+// （CN 5.13.1 / global 5.12.4，见 clientVersionFor）。
 func (c *Client) applyIdentityPreset(req *http.Request, preset identityPreset, a *auth.Auth) {
 	for k, v := range preset.headers {
 		req.Header.Set(k, v)

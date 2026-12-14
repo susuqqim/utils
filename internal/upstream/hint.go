@@ -11,6 +11,7 @@ package upstream
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -60,6 +61,9 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	case ErrHardCredit:
 		return "account credits exhausted at upstream; waiting for daily check-in to restore"
 	case ErrModelBlocked:
+		if rep := ParseOfflineReplacement(msg); rep != "" {
+			return fmt.Sprintf("upstream model is offline; switch to replacement model %s", rep)
+		}
 		return "upstream has no such model on this backend; switch model or retry on another account"
 	case ErrContentBlocked:
 		// 措辞不含 "upstream"：content_blocked 响应有不含上游字样的既有口径

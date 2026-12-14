@@ -46,7 +46,11 @@
     "blackcat_hours": [
       3
     ],
-    "activity_report_count": 2
+    "activity_report_count": 2,
+    "keepalive_renew_before": "168h",
+    "task_slot_jitter": "5m",
+    "task_account_delay": "2s",
+    "task_account_jitter": "3s"
   },
   "global": {
     "enabled": true,

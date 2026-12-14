@@ -22,6 +22,7 @@ func (s *Scheduler) RunBlackcatNow(force ...bool) {
 		log.Printf("blackcat: 当前不在 23:00–08:00 计数窗口，跳过")
 		return
 	}
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		// 夜猫子是任务体系中**唯一**整任务都是真实模型对话的（RunNightChats 逐条
 		// ChatStream 发 glm-5.2），与"让位防风控"正面冲突 → 暂停号必须跳过它
@@ -36,6 +37,10 @@ func (s *Scheduler) RunBlackcatNow(force ...bool) {
 		if a.IsGlobal() {
 			continue // D4 门控：global 无 CN 任务体系，不发起任何上游调用
 		}
+		if !first {
+			s.sleepAccountGap()
+		}
+		first = false
 		need, err := s.cfg.Upstream.BlackcatNeed(a)
 		if err != nil {
 			log.Printf("blackcat %s: %v", logfmt.Label(a.UID, a.Nickname), err)
@@ -50,6 +55,5 @@ func (s *Scheduler) RunBlackcatNow(force ...bool) {
 			continue
 		}
 		log.Printf("blackcat %s: 完成 %d 次夜间对话", logfmt.Label(a.UID, a.Nickname), ok)
-		time.Sleep(activityAccountDelay)
 	}
 }

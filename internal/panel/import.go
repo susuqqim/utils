@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/pool"
+	"workbuddy2api/internal/upstream"
 )
 
 // cockpitAccount 映射 cockpit tools 导出格式的单个账号。
@@ -106,14 +108,36 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-				log.Printf("panel: import checkin uid=%s: %v", uid, err)
+				if upstream.IsAlreadyCheckin(err) {
+					// 幂等已签：照样记「今日已签」，不当失败。
+					p.cfg.Pool.NoteCheckin(uid, "already")
+				} else {
+					log.Printf("panel: import checkin uid=%s: %v", uid, err)
+				}
+			} else {
+				p.cfg.Pool.NoteCheckin(uid, "ok")
 			}
 		}
-		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
+		// 初始余额走带到期明细的接口：导入即得到快过期积分与最早到期信息，
+		// 面板到期提醒不必等首轮余额刷新；失败回落 UserResource 只补余额。
+		if detail, err := p.cfg.Upstream.ResourceDetail(a); err == nil && detail != nil {
+			pkgs := make([]pool.PackageItem, 0, len(detail.PackageList))
+			for _, pkg := range detail.PackageList {
+				pkgs = append(pkgs, pool.PackageItem{Remain: pkg.Remain, Expire: pkg.Expire})
+			}
+			p.cfg.Pool.UpdateResourceDetail(uid, detail.Remain, detail.EarliestExpire,
+				detail.Urgent24hRemain, detail.Urgent72hRemain, pkgs...)
+			p.cfg.Pool.ReenableIfCredits(uid, detail.Remain, detail.Size)
+		} else if rm, tt, uerr := p.cfg.Upstream.UserResource(a); uerr == nil {
 			p.cfg.Pool.ReenableIfCredits(uid, rm, tt)
 		}
 
 		imported++
+	}
+
+	if imported > 0 {
+		// 可用账号集变了：失效积分构成缓存，避免 TTL 内页面仍展示旧集合。
+		p.invalidatePackagesCache()
 	}
 
 	total = len(accounts)

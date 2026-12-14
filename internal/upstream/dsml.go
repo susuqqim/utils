@@ -41,11 +41,17 @@ package upstream
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 	"time"
 )
+
+// ErrEmptyDSMLReply 表示上游回复在剥离孤立 DSML 闭合标签后既无可见正文也无 tool_calls，
+// 属于纯残缺空回复。调用方应把它判为上游异常（不冷却账号）。
+var ErrEmptyDSMLReply = errors.New("upstream reply contained only orphaned DSML closing tags")
 
 // markupPipe 是模型原生工具调用标记的分隔符：两个全角竖线 U+FF5C。
 const markupPipe = "\uFF5C\uFF5C"
@@ -100,6 +106,7 @@ type MarkupRepair struct {
 	rejected     int    // 识别到但未转换的块数（观测/排障用）
 	converted    int    // 已还原的调用数（观测用）
 	orphan       int    // 缺 calls 包裹、按正文透出的裸 invoke 头数（纯观测，不改写）
+	orphanClose  int    // 已剥离的孤立 DSML 闭合标签数（单/双全角竖线变体均计）
 }
 
 // NewMarkupRepair 按客户端声明的工具名构造修复器。
@@ -162,6 +169,15 @@ func (r *MarkupRepair) Orphan() int {
 	return r.orphan
 }
 
+// OrphanClose 返回本次流/响应里被剥离的孤立 DSML 闭合标签数量。
+// 与 Orphan()（裸 invoke 头观测，字节原样透出）口径分离，互不覆盖。
+func (r *MarkupRepair) OrphanClose() int {
+	if r == nil {
+		return 0
+	}
+	return r.orphanClose
+}
+
 // Feed 吃进一段正文增量，返回「应当作为正文透出的部分」与「还原出来的工具调用」。
 // 调用方必须把返回的正文按原顺序写出，并把返回的调用按出现顺序转成 tool_call。
 //
@@ -204,25 +220,30 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 	var calls []MarkupCall
 	for {
 		if !r.inBlock {
-			i := markupStartCandidate(s)
-			if i < 0 {
+			hit := nextMarkupHit(s)
+			if hit.pos < 0 {
 				// 纯观测：整段确认为正文，其中若有缺 calls 包裹的裸 invoke 头，记为孤儿。
 				// 只计数、不改写——这些字节照原样透出。
 				r.orphan += countOrphanInvokes(s)
 				emit.WriteString(s)
 				break
 			}
-			if len(s)-i < len(markupOpen) {
+			if hit.partial {
 				// 起点被截断在增量边界（上游把标记切成了两片）：留到下一片再判定。
-				// 只数 i 之前已确认透出的正文；s[i:] 进 hold、下一片再计数，避免双计。
-				r.orphan += countOrphanInvokes(s[:i])
-				emit.WriteString(s[:i])
-				r.hold = s[i:]
+				// 只数 hit.pos 之前已确认透出的正文；s[hit.pos:] 进 hold、下一片再计数，避免双计。
+				r.orphan += countOrphanInvokes(s[:hit.pos])
+				emit.WriteString(s[:hit.pos])
+				r.hold = s[hit.pos:]
 				break
 			}
-			r.orphan += countOrphanInvokes(s[:i])
-			emit.WriteString(s[:i])
-			s = s[i+len(markupOpen):]
+			r.orphan += countOrphanInvokes(s[:hit.pos])
+			emit.WriteString(s[:hit.pos])
+			s = s[hit.pos+hit.fullLen:]
+			if hit.kind == markupCandOrphanClose {
+				// 孤立闭合标签（无配对起始标签）：直接剥离并计数。
+				r.orphanClose++
+				continue
+			}
 			r.inBlock = true
 			continue
 		}
@@ -287,26 +308,152 @@ func countOrphanInvokes(s string) int {
 	return len(markupInvokeRe.FindAllStringIndex(s, -1))
 }
 
-// markupStartCandidate 返回 s 中最早的「可能是 markupOpen 起点」的下标：该位置之后
-// 要么正好是完整的 markupOpen，要么是 markupOpen 的一个前缀（被增量边界截断）。
-// 没有候选返回 -1。
-func markupStartCandidate(s string) int {
+const (
+	markupCandNone = iota
+	markupCandOpen
+	markupCandOrphanClose
+)
+
+// markupHit 是块外扫描命中的候选：完整的 markupOpen、完整的孤立闭合标签，
+// 或它们被增量边界截断后的合法前缀。
+type markupHit struct {
+	pos     int
+	kind    int
+	fullLen int
+	partial bool
+}
+
+// nextMarkupHit 返回 s 中最早命中「markupOpen 或孤立 DSML 闭合标签」的位置。
+// 没有候选时 pos = -1。合法前缀（partial）一定延伸到 s 的末尾。
+func nextMarkupHit(s string) markupHit {
 	for i := 0; i < len(s); i++ {
 		if s[i] != '<' {
 			continue
 		}
 		rest := s[i:]
-		if len(rest) >= len(markupOpen) {
-			if rest[:len(markupOpen)] == markupOpen {
-				return i
-			}
-			continue
+		if strings.HasPrefix(rest, markupOpen) {
+			return markupHit{pos: i, kind: markupCandOpen, fullLen: len(markupOpen)}
 		}
-		if strings.HasPrefix(markupOpen, rest) {
-			return i
+		if len(rest) < len(markupOpen) && strings.HasPrefix(markupOpen, rest) {
+			return markupHit{pos: i, kind: markupCandOpen, partial: true}
+		}
+		if n, full, partial := matchOrphanClose(rest); full || partial {
+			return markupHit{pos: i, kind: markupCandOrphanClose, fullLen: n, partial: partial}
 		}
 	}
-	return -1
+	return markupHit{pos: -1}
+}
+
+// matchOrphanClose 判定 s（以 "</" 开头）是否是孤立的 DSML 闭合标签：
+//
+//	</｜DSML｜ invoke> / </｜｜DSML｜｜ invoke>
+//	</｜DSML｜ calls>  / </｜｜DSML｜｜ calls>
+//	</｜DSML｜ parameter> / </｜｜DSML｜｜ parameter>
+//
+// 单/双全角竖线均可，DSML| 与关键字之间允许任意空白。
+// full=true 返回完整标签长度；partial=true 表示整个 s 是该类标签的合法前缀。
+func matchOrphanClose(s string) (n int, full bool, partial bool) {
+	if !strings.HasPrefix(s, "</") {
+		return 0, false, false
+	}
+	pos := 2
+	var ok, part bool
+	pos, ok, part = consumeMarkupPipes(s, pos)
+	if !ok {
+		return 0, false, part
+	}
+	pos, ok, part = consumeLiteralPrefix(s, pos, "DSML")
+	if !ok {
+		return 0, false, part
+	}
+	pos, ok, part = consumeMarkupPipes(s, pos)
+	if !ok {
+		return 0, false, part
+	}
+	pos = skipMarkupSpace(s, pos)
+	if pos >= len(s) {
+		return 0, false, true
+	}
+	rest := s[pos:]
+	matched := ""
+	for _, kw := range []string{"invoke", "calls", "parameter"} {
+		if strings.HasPrefix(rest, kw) {
+			matched = kw
+			break
+		}
+	}
+	if matched == "" {
+		for _, kw := range []string{"invoke", "calls", "parameter"} {
+			if len(rest) < len(kw) && strings.HasPrefix(kw, rest) {
+				return 0, false, true
+			}
+		}
+		return 0, false, false
+	}
+	pos += len(matched)
+	pos = skipMarkupSpace(s, pos)
+	if pos >= len(s) {
+		return 0, false, true
+	}
+	if s[pos] != '>' {
+		return 0, false, false
+	}
+	return pos + 1, true, false
+}
+
+// consumeMarkupPipes 消费 1~2 个 U+FF5C 全角竖线；count 超过 2 判为不匹配。
+func consumeMarkupPipes(s string, pos int) (newPos int, ok bool, partial bool) {
+	const pipe = "\uFF5C"
+	count := 0
+	for count < 3 && pos+len(pipe) <= len(s) && s[pos:pos+len(pipe)] == pipe {
+		pos += len(pipe)
+		count++
+	}
+	if count > 2 {
+		return pos, false, false
+	}
+	if pos == len(s) {
+		// 已消费的竖线可能是合法的单/双竖线，也可能还差第二个；count==0 时还差第一个。
+		return pos, false, true
+	}
+	// 剩余字节可能落在 U+FF5C 的多字节序列中间（保守等待下一片）。
+	if rem := s[pos:]; len(rem) < len(pipe) && strings.HasPrefix(pipe, rem) {
+		return pos, false, true
+	}
+	if count == 0 {
+		return pos, false, false
+	}
+	return pos, true, false
+}
+
+// consumeLiteralPrefix 消费字面量 lit：完整命中 ok=true；尾部是 lit 前缀时 partial=true。
+func consumeLiteralPrefix(s string, pos int, lit string) (newPos int, ok bool, partial bool) {
+	if pos >= len(s) {
+		return pos, false, true
+	}
+	rem := s[pos:]
+	if len(rem) >= len(lit) {
+		if rem[:len(lit)] == lit {
+			return pos + len(lit), true, false
+		}
+		return pos, false, false
+	}
+	if strings.HasPrefix(lit, rem) {
+		return pos, false, true
+	}
+	return pos, false, false
+}
+
+func skipMarkupSpace(s string, pos int) int {
+	for pos < len(s) {
+		switch s[pos] {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
 }
 
 // parseMarkupBlock 解析 calls 块内部（外层起止标记之间的内容）。
@@ -478,14 +625,23 @@ func ToolNameAllowlist(body []byte) map[string]bool {
 // 工具名判定按 allowed/allowUnknown 走严格或弱判定（见 NewMarkupRepair）。
 // 返回本次使用的修复器，调用方据 Converted/Seen/Rejected 记观测。
 func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allowUnknown bool) *MarkupRepair {
+	r, _ := RepairAggregatedResponseEx(resp, allowed, allowUnknown)
+	return r
+}
+
+// RepairAggregatedResponseEx 同 RepairAggregatedResponse，但额外返回错误：
+// 当响应里剥离过孤立 DSML 闭合标签、且最终既无可见非空白 content 也无 tool_calls 时，
+// 返回 ErrEmptyDSMLReply，供 handler 映射为 HTTP 502 且不冷却账号。
+func RepairAggregatedResponseEx(resp map[string]any, allowed map[string]bool, allowUnknown bool) (*MarkupRepair, error) {
 	r := NewMarkupRepair(allowed, allowUnknown)
 	if !r.Enabled() {
-		return r
+		return r, nil
 	}
 	choices, ok := resp["choices"].([]any)
 	if !ok {
-		return r
+		return r, nil
 	}
+	sawOrphanStrip := false
 	for _, ci := range choices {
 		c, ok := ci.(map[string]any)
 		if !ok {
@@ -495,26 +651,114 @@ func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allo
 		if !ok {
 			continue
 		}
-		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
-			continue
-		}
-		if fr, _ := c["finish_reason"].(string); fr != "stop" {
-			continue
-		}
 		text, _ := msg["content"].(string)
-		if text == "" || !strings.Contains(text, markupPipe) {
+		if text == "" || !strings.Contains(text, "\uFF5C") {
 			continue
 		}
+		hasTools := false
+		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+			hasTools = true
+		}
+		fr, _ := c["finish_reason"].(string)
+		if hasTools || fr != "stop" {
+			// 已有结构化 tool_calls 或 finish_reason 非 stop：只剥离块外孤立闭合标签，
+			// 绝不覆盖既有 tool_calls、绝不修改 finish_reason。
+			before := r.OrphanClose()
+			clean := stripOrphanClosingTags(r, text)
+			if r.OrphanClose() > before {
+				sawOrphanStrip = true
+				msg["content"] = clean
+			}
+			continue
+		}
+		before := r.OrphanClose()
 		emit, calls := r.Feed(text)
 		emit += r.Flush()
-		if len(calls) == 0 {
+		stripped := r.OrphanClose() - before
+		if len(calls) > 0 {
+			msg["content"] = emit
+			msg["tool_calls"] = markupMessageToolCalls(calls)
+			c["finish_reason"] = "tool_calls"
+			if stripped > 0 {
+				sawOrphanStrip = true
+			}
 			continue
 		}
-		msg["content"] = emit
-		msg["tool_calls"] = markupMessageToolCalls(calls)
-		c["finish_reason"] = "tool_calls"
+		if stripped > 0 {
+			sawOrphanStrip = true
+			msg["content"] = emit
+		}
 	}
-	return r
+	if sawOrphanStrip {
+		if hasVisibleAggregatedOutput(resp) {
+			log.Printf("WARN: [upstream] non-stream reply contained %d orphaned DSML closing tag(s) (stripped; visible output retained)", r.OrphanClose())
+		} else {
+			return r, ErrEmptyDSMLReply
+		}
+	}
+	return r, nil
+}
+
+// stripOrphanClosingTags 只剥离完整文本中块外的孤立 DSML 闭合标签：完整的 calls
+// 包裹块（markupOpen .. markupClose）原样保留，绝不改写块内字节。仅用于已有
+// tool_calls 或 finish_reason 非 stop 的聚合 choice。
+func stripOrphanClosingTags(r *MarkupRepair, s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inBlock := false
+	pos := 0
+	for pos < len(s) {
+		if inBlock {
+			k := strings.Index(s[pos:], markupClose)
+			if k < 0 {
+				b.WriteString(s[pos:])
+				break
+			}
+			end := pos + k + len(markupClose)
+			b.WriteString(s[pos:end])
+			pos = end
+			inBlock = false
+			continue
+		}
+		if strings.HasPrefix(s[pos:], markupOpen) {
+			b.WriteString(markupOpen)
+			pos += len(markupOpen)
+			inBlock = true
+			continue
+		}
+		if n, full, _ := matchOrphanClose(s[pos:]); full {
+			if r != nil {
+				r.orphanClose++
+			}
+			pos += n
+			continue
+		}
+		b.WriteByte(s[pos])
+		pos++
+	}
+	return b.String()
+}
+
+// hasVisibleAggregatedOutput 判断聚合响应里是否还有任何可见非空白正文或 tool_calls。
+func hasVisibleAggregatedOutput(resp map[string]any) bool {
+	choices, _ := resp["choices"].([]any)
+	for _, ci := range choices {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		msg, _ := c["message"].(map[string]any)
+		if msg == nil {
+			continue
+		}
+		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+			return true
+		}
+		if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // markupMessageToolCalls 把还原出来的调用转成**非流式** message.tool_calls 数组。
