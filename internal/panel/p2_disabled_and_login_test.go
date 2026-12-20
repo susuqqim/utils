@@ -3,17 +3,21 @@
 //     且 packages 不再对禁用号打上游 CreditPackages，并返回 excluded_disabled；
 //   - 解冻/禁用/移除/导入都会失效积分构成缓存（5 分钟 TTL 不再展示旧集合）；
 //   - 导入时「今天已签到」按幂等成功记 NoteCheckin，初始余额走 ResourceDetail（含到期明细）；
-//   - CN 登录链路注入确定性设备三头，global 域不带。
+//   - CN 登录链路注入按会话随机设备三头并复用至 poll，global 域不带。
 package panel
 
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -334,12 +338,16 @@ func TestImportAlreadyCheckinAndResourceDetail(t *testing.T) {
 	}
 }
 
-// TestLoginDeviceHeadersCNOnly CN 登录链路注入确定性设备三头；global 域保持零回归。
+// TestLoginDeviceHeadersCNOnly CN 登录链路注入独立随机 UUID v4 设备三头 + 平台通用设备名 + 对齐官方 UA；
+// global 域保持不带 X-Device-* 且使用 global 登录 UA。
 func TestLoginDeviceHeadersCNOnly(t *testing.T) {
 	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 	cn := httptest.NewRequest(http.MethodPost, "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI", nil)
 	commonHeaders(cn, originRefererCN)
+	if got, want := cn.Header.Get("User-Agent"), upstream.DefaultLoginUA("cn"); got != want {
+		t.Errorf("CN User-Agent=%q want %q", got, want)
+	}
 	dev := cn.Header.Get("X-Device-Id")
 	if dev == "" {
 		t.Fatal("CN auth/state 必须带 X-Device-Id")
@@ -350,22 +358,207 @@ func TestLoginDeviceHeadersCNOnly(t *testing.T) {
 	if got := cn.Header.Get("X-Channel-Device-Id"); got != dev {
 		t.Errorf("X-Channel-Device-Id=%q want 与 X-Device-Id 同值 %q", got, dev)
 	}
-	if got := cn.Header.Get("X-Device-Name"); got != "MacBook%20Pro" {
-		t.Errorf("X-Device-Name=%q want MacBook%%20Pro", got)
+	wantDevName := cnDeviceNameFor(runtime.GOOS)
+	if got := cn.Header.Get("X-Device-Name"); got != wantDevName {
+		t.Errorf("X-Device-Name=%q want %q", got, wantDevName)
 	}
-	// 确定性：同一主机每次派生一致（官方桌面端同机同 id）。
+	// 独立性：两次独立 commonHeaders 调用生成不同 X-Device-Id（避免多号共享同机派生 ID）。
 	cn2 := httptest.NewRequest(http.MethodPost, "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI", nil)
 	commonHeaders(cn2, originRefererCN)
-	if got := cn2.Header.Get("X-Device-Id"); got != dev {
-		t.Errorf("设备头必须确定（%q != %q）", got, dev)
+	dev2 := cn2.Header.Get("X-Device-Id")
+	if !uuidV4.MatchString(dev2) {
+		t.Errorf("second X-Device-Id=%q 不是小写 UUID v4", dev2)
+	}
+	if dev2 == dev {
+		t.Errorf("两次独立调用应生成不同 X-Device-Id（均得 %q）", dev)
 	}
 
-	// global 域官方 web 链路不带这三个头。
+	// 平台通用设备名映射（绝不泄漏真实主机名）。
+	for _, tc := range []struct {
+		goos string
+		want string
+	}{
+		{"windows", "Windows%20PC"},
+		{"darwin", "MacBook%20Pro"},
+		{"linux", "Linux%20PC"},
+	} {
+		if got := cnDeviceNameFor(tc.goos); got != tc.want {
+			t.Errorf("cnDeviceNameFor(%q)=%q want %q", tc.goos, got, tc.want)
+		}
+	}
+
+	// global 域官方 web 链路不带设备三头，且 UA 为 global 登录 UA。
 	gl := httptest.NewRequest(http.MethodPost, "https://www.workbuddy.ai/v2/plugin/auth/state?platform=CLI", nil)
 	commonHeaders(gl, originRefererGlobal)
+	if got, want := gl.Header.Get("User-Agent"), upstream.DefaultLoginUA("global"); got != want {
+		t.Errorf("global User-Agent=%q want %q", got, want)
+	}
 	for _, h := range []string{"X-Device-Id", "X-Channel-Device-Id", "X-Device-Name"} {
 		if got := gl.Header.Get(h); got != "" {
 			t.Errorf("global 域不得注入 %s（got %q）", h, got)
 		}
+	}
+}
+
+type loginRTFunc func(*http.Request) (*http.Response, error)
+
+func (f loginRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestLoginSessionDeviceIDConsistencyAndIsolation 端到端验证：
+//  1. 两次 CN /panel/api/login/start 产生不同 X-Device-Id；
+//  2. 同一 CN 会话内 auth/state → auth/token → login/account 严格复用同一 X-Device-Id / X-Device-Name；
+//  3. Global /panel/api/login/start 不发任何 X-Device-* 且 UA 对齐 DefaultLoginUA("global")。
+func TestLoginSessionDeviceIDConsistencyAndIsolation(t *testing.T) {
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	// 本地 stub 上游计费/签到，避免登录完成后的自动签到与余额刷新触达真实公网。
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "resource") {
+			_, _ = w.Write([]byte(pkgResourceBody()))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"status":1}}`))
+	}))
+	defer upSrv.Close()
+
+	type capturedReq struct {
+		path      string
+		host      string
+		ua        string
+		devID     string
+		chanDevID string
+		devName   string
+	}
+	var (
+		mu       sync.Mutex
+		captured []capturedReq
+		stateSeq atomic.Int32
+	)
+
+	rt := loginRTFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		captured = append(captured, capturedReq{
+			path:      r.URL.Path,
+			host:      r.URL.Host,
+			ua:        r.Header.Get("User-Agent"),
+			devID:     r.Header.Get("X-Device-Id"),
+			chanDevID: r.Header.Get("X-Channel-Device-Id"),
+			devName:   r.Header.Get("X-Device-Name"),
+		})
+		mu.Unlock()
+
+		var body string
+		switch {
+		case strings.Contains(r.URL.Path, "/auth/state"):
+			n := stateSeq.Add(1)
+			body = fmt.Sprintf(`{"code":0,"data":{"state":"st-%d","authUrl":"https://auth.example/st-%d"}}`, n, n)
+		case strings.Contains(r.URL.Path, "/auth/token"):
+			body = `{"code":0,"data":{"accessToken":"at-cn-1","refreshToken":"rt-cn-1","expiresIn":3600}}`
+		case strings.Contains(r.URL.Path, "/login/account"):
+			body = `{"code":0,"data":{"uid":"uid-cn-e2e-1","nickname":"e2e-user"}}`
+		default:
+			return nil, fmt.Errorf("unexpected login request: %s", r.URL.String())
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+
+	up := &upstream.Client{
+		HTTP:              upSrv.Client(),
+		BillingBaseCN:     upSrv.URL,
+		ChatBaseCN:        upSrv.URL,
+		BillingBaseGlobal: upSrv.URL,
+		ChatBaseGlobal:    upSrv.URL,
+	}
+	p := New(Config{
+		Version:        "test",
+		APIKey:         "k",
+		Pool:           pool.New(""),
+		Upstream:       up,
+		AuthDir:        t.TempDir(),
+		LoginTransport: rt,
+	})
+
+	// 1. 两次 CN login/start 必须各自生成不同的 X-Device-Id。
+	rec1 := panelReq(t, p.loginStart, http.MethodPost, "/panel/api/login/start", bytes.NewBufferString(`{"realm":"cn"}`), "application/json")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("cn loginStart #1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	m1 := decodeJSON(t, rec1)
+	st1, _ := m1["state"].(string)
+	if st1 == "" {
+		t.Fatalf("cn loginStart #1 missing state: %v", m1)
+	}
+
+	rec2 := panelReq(t, p.loginStart, http.MethodPost, "/panel/api/login/start", bytes.NewBufferString(`{"realm":"cn"}`), "application/json")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("cn loginStart #2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	// 2. 针对第一个 CN 会话执行 login/poll：auth/token 与 login/account 必须复用 #1 的设备三头。
+	recPoll := panelReq(t, p.loginPoll, http.MethodGet, "/panel/api/login/poll?state="+st1, nil, "")
+	if recPoll.Code != http.StatusOK {
+		t.Fatalf("cn loginPoll status=%d body=%s", recPoll.Code, recPoll.Body.String())
+	}
+	mp := decodeJSON(t, recPoll)
+	if done, _ := mp["done"].(bool); !done {
+		t.Fatalf("cn loginPoll done=%v want true (body=%s)", mp["done"], recPoll.Body.String())
+	}
+
+	// 3. Global login/start：不带任何 X-Device-* 且 UA 对齐 DefaultLoginUA("global")。
+	recGlobal := panelReq(t, p.loginStart, http.MethodPost, "/panel/api/login/start", bytes.NewBufferString(`{"realm":"global"}`), "application/json")
+	if recGlobal.Code != http.StatusOK {
+		t.Fatalf("global loginStart status=%d body=%s", recGlobal.Code, recGlobal.Body.String())
+	}
+
+	mu.Lock()
+	reqs := append([]capturedReq(nil), captured...)
+	mu.Unlock()
+
+	// 期望捕获 5 条请求：cn#1 state、cn#2 state、cn#1 token、cn#1 account、global state。
+	if len(reqs) != 5 {
+		t.Fatalf("captured requests=%d want 5: %+v", len(reqs), reqs)
+	}
+	cnStart1, cnStart2, cnToken, cnAccount, globalStart := reqs[0], reqs[1], reqs[2], reqs[3], reqs[4]
+
+	wantCNUA := upstream.DefaultLoginUA("cn")
+	wantDevName := cnDeviceNameFor(runtime.GOOS)
+	for i, r := range []capturedReq{cnStart1, cnStart2, cnToken, cnAccount} {
+		if r.ua != wantCNUA {
+			t.Errorf("cn req[%d] (%s) UA=%q want %q", i, r.path, r.ua, wantCNUA)
+		}
+		if !uuidV4.MatchString(r.devID) {
+			t.Errorf("cn req[%d] (%s) X-Device-Id=%q not UUID v4", i, r.path, r.devID)
+		}
+		if r.chanDevID != r.devID {
+			t.Errorf("cn req[%d] (%s) X-Channel-Device-Id=%q != X-Device-Id %q", i, r.path, r.chanDevID, r.devID)
+		}
+		if r.devName != wantDevName {
+			t.Errorf("cn req[%d] (%s) X-Device-Name=%q want %q", i, r.path, r.devName, wantDevName)
+		}
+	}
+	if cnStart1.devID == cnStart2.devID {
+		t.Errorf("两次 CN login/start 必须生成不同 X-Device-Id（均得 %q）", cnStart1.devID)
+	}
+	if cnToken.devID != cnStart1.devID || cnToken.devName != cnStart1.devName {
+		t.Errorf("auth/token 设备头未复用 auth/state：token=(%q,%q) state=(%q,%q)",
+			cnToken.devID, cnToken.devName, cnStart1.devID, cnStart1.devName)
+	}
+	if cnAccount.devID != cnStart1.devID || cnAccount.devName != cnStart1.devName {
+		t.Errorf("login/account 设备头未复用 auth/state：account=(%q,%q) state=(%q,%q)",
+			cnAccount.devID, cnAccount.devName, cnStart1.devID, cnStart1.devName)
+	}
+
+	wantGlobalUA := upstream.DefaultLoginUA("global")
+	if globalStart.ua != wantGlobalUA {
+		t.Errorf("global login/start UA=%q want %q", globalStart.ua, wantGlobalUA)
+	}
+	if globalStart.devID != "" || globalStart.chanDevID != "" || globalStart.devName != "" {
+		t.Errorf("global login/start 不得发 X-Device-*（got id=%q chan=%q name=%q）",
+			globalStart.devID, globalStart.chanDevID, globalStart.devName)
 	}
 }

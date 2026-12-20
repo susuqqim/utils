@@ -93,6 +93,11 @@ type Config struct {
 
 	// Shutdown 触发网关服务关闭；nil 时返回 501。
 	Shutdown func() error
+
+	// LoginTransport 可选：面板 OAuth 登录/轮询使用的出站 Transport。
+	// 配置出站代理时由 main 注入与 upstream 共享的 Transport，保证登录出口与对话/刷新出口一致；
+	// nil 时保持默认 loginHTTP（对既有单测零回归）。
+	LoginTransport http.RoundTripper
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -233,10 +238,12 @@ func (p *Panel) unlockAccount(uid string) {
 // 防止"开了添加账号弹窗就走开"的会话永久滞留。
 const loginTTL = 15 * time.Minute
 
-// loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）。
+// loginSession 进行中的 OAuth 会话：创建时刻 + realm + CN 本次登录独立设备信息。
 type loginSession struct {
-	created time.Time
-	realm   string // "cn" / "global"，缺省 cn
+	created    time.Time
+	realm      string // "cn" / "global"，缺省 cn
+	deviceID   string // CN 本次 OAuth 会话独立随机 UUID v4；global 为空
+	deviceName string // CN 本次 OAuth 会话设备名（URL 编码）；global 为空
 }
 
 // New 构建面板。

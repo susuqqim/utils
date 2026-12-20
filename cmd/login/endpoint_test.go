@@ -3,6 +3,8 @@ package main
 import (
 	"net/http"
 	"testing"
+
+	"workbuddy2api/internal/upstream"
 )
 
 // TestRealmConfig 按 realm 映射上游 base 与 Origin/Referer origin：
@@ -32,19 +34,33 @@ func TestRealmConfig(t *testing.T) {
 	}
 }
 
-// TestCommonHeadersPerOrigin commonHeaders 按传入 origin 设置 Origin/Referer 头
-// （Origin 不带尾斜杠、Referer 带尾斜杠，与上游 curl 抓包一致）。
+// TestCommonHeadersPerOrigin commonHeaders 按传入 origin 设置 Origin/Referer 与对齐官方的 User-Agent
+// （Origin 不带尾斜杠、Referer 带尾斜杠，UA 按 realm 走 upstream.DefaultLoginUA）。
 func TestCommonHeadersPerOrigin(t *testing.T) {
-	get := commonHeaders("https://www.workbuddy.ai")
-	req, err := http.NewRequest(http.MethodGet, "https://x/", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	get(req)
-	if got := req.Header.Get("Origin"); got != "https://www.workbuddy.ai" {
-		t.Errorf("Origin=%q want https://www.workbuddy.ai", got)
-	}
-	if got := req.Header.Get("Referer"); got != "https://www.workbuddy.ai/" {
-		t.Errorf("Referer=%q want https://www.workbuddy.ai/", got)
+	for _, tc := range []struct {
+		name   string
+		origin string
+		wantUA string
+	}{
+		{"global", originRefererGlobal, upstream.DefaultLoginUA("global")},
+		{"cn", originRefererCN, upstream.DefaultLoginUA("cn")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := commonHeaders(tc.origin)
+			req, err := http.NewRequest(http.MethodGet, "https://x/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			set(req)
+			if got := req.Header.Get("Origin"); got != tc.origin {
+				t.Errorf("Origin=%q want %q", got, tc.origin)
+			}
+			if got := req.Header.Get("Referer"); got != tc.origin+"/" {
+				t.Errorf("Referer=%q want %q", got, tc.origin+"/")
+			}
+			if got := req.Header.Get("User-Agent"); got != tc.wantUA {
+				t.Errorf("User-Agent=%q want %q", got, tc.wantUA)
+			}
+		})
 	}
 }

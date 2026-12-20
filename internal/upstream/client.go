@@ -1015,6 +1015,76 @@ func New() *Client {
 	return c
 }
 
+// ParseProxyURL 校验并解析出站代理 URL（支持 http / https / socks5 / socks5h）。
+// 空串返回 (nil, nil) 表示沿用环境变量（http.ProxyFromEnvironment）。
+func ParseProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f {
+			return nil, fmt.Errorf("代理地址含空白或控制字符")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return nil, fmt.Errorf("不是合法 URL: %v", ue.Err)
+		}
+		return nil, fmt.Errorf("不是合法 URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("只支持 http/https/socks5/socks5h（实得 %q）", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("缺少主机名")
+	}
+	if p := u.Port(); p != "" {
+		n, perr := strconv.Atoi(p)
+		if perr != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("非法端口 %q", p)
+		}
+	}
+	u.Scheme = scheme
+	return u, nil
+}
+
+// SetProxyURL 为共享出站 Transport（HTTP 与 ChatHTTP 共用）设置代理。
+// raw 为空时恢复默认 http.ProxyFromEnvironment；设置后立即清理旧空闲连接池。
+func (c *Client) SetProxyURL(raw string) error {
+	u, err := ParseProxyURL(raw)
+	if err != nil {
+		return err
+	}
+	if c == nil || c.HTTP == nil {
+		return nil
+	}
+	tr, ok := c.HTTP.Transport.(*http.Transport)
+	if !ok {
+		if u != nil {
+			return fmt.Errorf("transport %T does not support proxy configuration", c.HTTP.Transport)
+		}
+		return nil
+	}
+	if u == nil {
+		tr.Proxy = http.ProxyFromEnvironment
+	} else {
+		proxyU := *u
+		// Go 1.22 标准库 net/http 对 socks5 默认走远端域名解析，但不识别字面量 "socks5h"。
+		if proxyU.Scheme == "socks5h" {
+			proxyU.Scheme = "socks5"
+		}
+		tr.Proxy = http.ProxyURL(&proxyU)
+	}
+	tr.CloseIdleConnections()
+	return nil
+}
+
 // chatHTTP 返回聊天专用 client；未设置（如测试只注入 HTTP）时回落 HTTP。
 func (c *Client) chatHTTP() *http.Client {
 	if c.ChatHTTP != nil {

@@ -1,35 +1,35 @@
 {
-  "version": "1.11.37",
-  "sha256": "34c01f053afd4623831cbb77d5156677e01aa15bd500be461e1172507179cefe",
-  "size": 12442624,
+  "version": "1.11.38",
+  "sha256": "c8d8ae27cdfe99f47e89dcb00ab9904d9a4f946ac9a430db3b2c4c235305460f",
+  "size": 12462080,
   "urls": [
-    "https://github.com/susuqqim/utils/releases/download/v1.11.37/wb2api-core.exe"
+    "https://github.com/susuqqim/utils/releases/download/v1.11.38/wb2api-core.exe"
   ],
-  "generated": "2026-12-14T17:51:38.5966574Z",
-  "notes": "# WorkBuddy2API 更新说明（1.11.37）\n\n二进制内报版本：**1.11.37-panel**（构建戳 a035271）。\n\n## 重点修复与新特性\n\n### 1. 认证防重放吊销与全链路 401/12153 自愈摘除（P0）\n- **一次性 Refresh Token 防重放保护**：`/v2/plugin/auth/token/refresh` 改用 `httptrace.WroteRequest` 守卫，仅允许发包前建连失败重试，请求写出后绝不重放旧 RT；单飞刷新成功后在锁内立即 `SaveAtomic()` 落盘，新增 `RefreshTokenIfNeeded` 在单飞内二次确认到期时间，杜绝并发双刷导致 `12153: refresh token revoked`；\n- **全链路 401/12153 自愈与吊销精准摘除**：\n  - `keepalive` 遇到 `12153` 不再盲信本地 `expires_at`，先用 AT 做轻量 `UserResource` 探活——真可用才标 `renew_dead`（不可续期），实证 `401 / Session has been revoked` 立即摘出健康池并标注 `session revoked (re-login required)`；\n  - `balance`、`checkin`、`streak-bonus`、`travel` 统一接入 401 按需刷新重试闭环（签到 401 刷新失败后跳过同轮余额查询，避免双倍记数）；`handler` 透传 chat 401 `WWW-Authenticate` 挑战头，命中 revoked 即时禁用；\n- **保活提前续期窗口与定时任务抖动**：新增 `schedule.keepalive_renew_before`（默认 `168h`，`0` 为全量刷，面板手动保活仍全量）、`task_slot_jitter`（默认 `5m`）、`task_account_delay`（默认 `2s`）、`task_account_jitter`（默认 `3s`），支持热更新与设 `0` 关闭，避免 30 天令牌每天无谓轮换与整点齐发风控。\n\n### 2. 官方 2026-12 身份对齐、孤立 DSML 闭合修复与新业务码分流（P1）\n- **WorkBuddy 最新官方身份对齐**：升级默认客户端版本至 CN **`5.13.1`**（CLI **`2.185.0`**）、Global **`5.12.4`**（CLI **`2.181.0`**），对齐 `X-Stainless-Package-Version: 7.39.0`、CN 对话 `X-Agent-Core: agent-cli` 与 CN 登录授权设备头；\n- **DeepSeek 孤立 DSML 闭合标签剥离**：流式与非流式均在块外剥离孤立的 `</｜｜DSML｜｜ invoke/calls/parameter>`（含单/双全角竖线及已有 `tool_calls` 场景）；若剥离后既无可见正文也无 `tool_calls`，流式改发 SSE error 帧、非流式返回 `502` 且不冷却账号；\n- **新业务码分流**：`14024`（模型池限额）按 `(账号, 模型)` 软冷却（即使不带重置时间也不牵连整号，且修正数字尾边界防误伤 `140240`/`60040`）；`11166`（下线模型）归入 `ErrModelBlocked` 并在 `gateway_hint` 提示官方替代模型。\n\n### 3. 面板统计修正与安全加固（P2）\n- 面板顶部总积分、到期提醒与积分构成页排除已禁用账号（保留暂停号、单号卡片照常显示余额，且不再向禁用号发起查包请求），解冻/禁用/登录/导入/移除自动失效缓存；\n- 扫码登录与批量导入补齐今日已签标记（`NoteCheckin`）及 `ResourceDetail` 快过期明细；\n- 免鉴权模式（`api_key=\"\"`）CORS 收紧为仅回显本机回环 `Origin`（+ `Vary: Origin`）；无 `msg` 上游错误保留脱敏后的响应体摘要。\n\n## 升级方式\n\n- **Windows**：面板「立即更新」，或 `msiexec /i workbuddy2api-1.11.37-x64.msi /passive`。\n- **Linux（原生）**：面板「立即更新」，或执行 `wb2api update`（也可直接下载 `wb2api-linux-amd64` / `wb2api-linux-arm64` 并按 `SHA256SUMS` 校验）。\n",
+  "generated": "2026-12-20T10:00:04.5273840Z",
+  "notes": "# WorkBuddy2API v1.11.38\n\n> **重要升级说明**：本版本**正式取代并撤回 `v1.11.37`**。`v1.11.37` 在国内版（CN）OAuth 登录阶段误用「按主机名固定派生 `X-Device-Id`」叠加硬编码 `MacBook%20Pro` 与旧版 `CLI/2.63.2` UA，容易将同机多号强绑定为同设备多开并触发上游异步吊销（`401 Session has been revoked` / `12153 refresh token revoked`）。**强烈建议 `v1.11.37` 用户立即升级至 `v1.11.38`，并在升级后重新登录已失效的 CN 账号。**\n\n## 核心修复与新增能力\n\n1. **CN OAuth 登录每会话独立设备标识与 UA 对齐**\n   - 移除按主机名固定派生的 `X-Device-Id`，改为每次 CN OAuth 登录使用 `crypto/rand` 生成独立的随机小写 RFC 4122 UUID v4；\n   - 同一次授权流的 `auth/state → auth/token → login/account` 三步严格复用同一个 `X-Device-Id` / `X-Channel-Device-Id`，不同账号与不同登录互不撞车；\n   - `X-Device-Name` 随宿主平台自动对齐（`Windows%20PC` / `MacBook%20Pro` / `Linux%20PC`，绝不泄漏真实主机名）；\n   - 登录 UA 与对话端统一对齐至最新官方版本（移除旧 `CLI/2.63.2` 硬编码），Global 域保持零 `X-Device-*` 头。\n\n2. **消除计费/签到/保活路径裸发 `Go-http-client` UA**\n   - `BillingHeaders` 默认发送 `WorkBuddy/<ver>`（不再要求先配置 `upstream.client_name`），彻底杜绝余额刷新、签到、旅行、成长等后台接口暴露 `Go-http-client` 默认 UA（显式 `upstream.user_agent` 仍保持最高优先级）。\n\n3. **401 会话吊销防连杀与域级熔断**\n   - 新增 `pool.revoked_rotate_max`（环境变量 `WB2A_REVOKED_ROTATE_MAX`，默认 `0`）：收到上游 `Session has been revoked` / `refresh token revoked` 时立即停转并返回 `401`（`code: \"session_revoked\"`），避免单号被吊销后跨号轮转连杀健康账号与客户端 503 重试风暴；\n   - 同域在窗口内连续发生多次吊销时自动触发该域暂停保护（不影响另一域）。\n\n4. **出站代理支持（对话 / 刷新 / 计费 / 面板 OAuth 登录同出口）**\n   - 新增 `upstream.proxy_url`（环境变量 `WB2A_UPSTREAM_PROXY_URL`），支持 `http` / `https` / `socks5` / `socks5h`（自动归一 `socks5h → socks5` 兼容 Go 标准库远程 DNS 解析），启动日志自动脱敏凭据；\n   - 面板 OAuth 登录/轮询自动共享同一出站代理 `Transport`，确保登录出口与后续对话/刷新出口一致。\n\n5. **官方客户端版本对齐**\n   - 默认版本段升级至官方当前最新版：CN `5.13.2`（内置 CLI `2.185.0`）、Global `5.12.5`（内置 CLI `2.181.0`）。\n\n## 完整保留自 v1.11.37 的正面改进\n- 一次性 `refreshToken` 单飞防重放保护（`doJSONNoReplayAfterWrite` + `RefreshTokenIfNeeded`）与 `401 / 12153` 自愈分流；\n- 保活提前续期窗口（`schedule.keepalive_renew_before`，默认 `168h`）与定时任务随机抖动（`task_slot_jitter` / `task_account_delay` / `task_account_jitter`）；\n- DeepSeek 孤立 DSML 闭合标签剥离与空回复异常转译；\n- `14024`（模型池限额）与 `11166`（下线模型替代提示）精细分流；\n- 面板积分合计/到期提醒/积分构成排除已禁用账号，登录/导入热加载补齐当日签到状态与快过期明细。\n\n## 发行产物（7 项全量校验）\n- `wb2api-core.exe`（Windows amd64）\n- `workbuddy2api-1.11.38-x64.msi`（Windows 安装包）\n- `wb2api-linux-amd64` / `wb2api-linux-arm64`（Linux 静态 ELF64 二进制）\n- `latest.json`、`SHA256SUMS`、`RELEASE-NOTES.md`\n",
   "msi": {
-    "name": "workbuddy2api-1.11.37-x64.msi",
-    "url": "https://github.com/susuqqim/utils/releases/download/v1.11.37/workbuddy2api-1.11.37-x64.msi",
-    "sha256": "87c7ea97af3885b91647b9ae74df4e4b7d81b8e500365f71db705b2ca4038f93",
-    "size": 4407296
+    "name": "workbuddy2api-1.11.38-x64.msi",
+    "url": "https://github.com/susuqqim/utils/releases/download/v1.11.38/workbuddy2api-1.11.38-x64.msi",
+    "sha256": "4fe62ac03a28ebe30d437c60ffd13b42a9c02e4b8284cc28e3695d387fe663af",
+    "size": 4419584
   },
   "binaries": {
     "windows/amd64": {
       "name": "wb2api-core.exe",
-      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.37/wb2api-core.exe",
-      "sha256": "34c01f053afd4623831cbb77d5156677e01aa15bd500be461e1172507179cefe",
-      "size": 12442624
+      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.38/wb2api-core.exe",
+      "sha256": "c8d8ae27cdfe99f47e89dcb00ab9904d9a4f946ac9a430db3b2c4c235305460f",
+      "size": 12462080
     },
     "linux/amd64": {
       "name": "wb2api-linux-amd64",
-      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.37/wb2api-linux-amd64",
-      "sha256": "d6f60c1e6118a7600215d5b9db3359270524e892b5ab7ffdf7e55aadfbb1a707",
-      "size": 10920096
+      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.38/wb2api-linux-amd64",
+      "sha256": "813eece420aa589aa6e43a1573a86b449ac55796c0a7799aeb7f9e09d2e1fc42",
+      "size": 10940576
     },
     "linux/arm64": {
       "name": "wb2api-linux-arm64",
-      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.37/wb2api-linux-arm64",
-      "sha256": "4c8aeec644240e23a5842d07d1e8bc31301e82f1bc6001e67d248c0f8b7e5fd0",
+      "url": "https://github.com/susuqqim/utils/releases/download/v1.11.38/wb2api-linux-arm64",
+      "sha256": "19ff3b38a94ba528cf8e480b6db0a3f4eb5191f28651ba8c7a85f14e2ca46707",
       "size": 10158240
     }
   }

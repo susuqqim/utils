@@ -9,8 +9,8 @@ import (
 )
 
 // globalUAString global realm 默认出站 UA：第二段 platform 品牌为官方国际版
-// `WorkBuddy AI`，版本段跟随 global 默认客户端版本与内置 CLI 版本（5.12.4/2.181.0）。
-const globalUAString = "WorkBuddy/5.12.4 WorkBuddy AI/5.12.4 CLI/2.181.0"
+// `WorkBuddy AI`，版本段跟随 global 默认客户端版本与内置 CLI 版本（5.12.5/2.181.0）。
+const globalUAString = "WorkBuddy/5.12.5 WorkBuddy AI/5.12.5 CLI/2.181.0"
 
 // TestChatHeadersGlobalRealm global 账号的 chat 请求头对齐 intl 三件套：
 //  1. UA 含 `WorkBuddy AI/<v>` 平台段（非 CN 的 `WorkBuddy/<v>`）；

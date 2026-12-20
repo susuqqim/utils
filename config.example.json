@@ -70,7 +70,8 @@
     "identity": "",
     "private_data": "auto",
     "client_name": "WorkBuddy",
-    "passthrough_ip": false
+    "passthrough_ip": false,
+    "proxy_url": ""
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,
@@ -94,6 +95,7 @@
     "breaker_cooldown": "30m",
     "breaker_cooldown_max": "6h",
     "restricted_rotate_max": 0,
+    "revoked_rotate_max": 0,
     "restriction_ttl": "2h",
     "restriction_wave_window": "15m",
     "restriction_wave_min": 2,

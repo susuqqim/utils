@@ -505,28 +505,28 @@ func TestP1_1VersionsHeadersAndOverridePriority(t *testing.T) {
 	auth.SetGlobalEnabled(true)
 	t.Cleanup(func() { auth.SetGlobalEnabled(prev) })
 
-	if defaultClientVersion != "5.13.1" || defaultClientVersionGlobal != "5.12.4" ||
+	if defaultClientVersion != "5.13.2" || defaultClientVersionGlobal != "5.12.5" ||
 		defaultCliVersion != "2.185.0" || defaultCliVersionGlobal != "2.181.0" ||
 		defaultStainlessPackageVersion != "7.39.0" {
 		t.Fatalf("版本常量 = CN %q/%q global %q/%q stainless %q",
 			defaultClientVersion, defaultCliVersion, defaultClientVersionGlobal,
 			defaultCliVersionGlobal, defaultStainlessPackageVersion)
 	}
-	if desktopUA != "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0" {
-		t.Errorf("desktopUA=%q want CN 5.13.1/2.185.0", desktopUA)
+	if desktopUA != "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0" {
+		t.Errorf("desktopUA=%q want CN 5.13.2/2.185.0", desktopUA)
 	}
 
 	cn := &auth.Auth{UID: "p0-cn", AccessToken: "at"}
 	global := &auth.Auth{UID: "p0-g", AccessToken: "at", Domain: "www.workbuddy.ai"}
 
-	// CN：UA/X-IDE-Version 5.13.1 + CLI 2.185.0，X-Agent-Core + X-Stainless 都发。
+	// CN：UA/X-IDE-Version 5.13.2 + CLI 2.185.0，X-Agent-Core + X-Stainless 都发。
 	reqCN := p0HeaderReq(t)
 	(&Client{GlobalEnabled: true}).ChatHeaders(reqCN, cn, "", ChatMeta{})
-	if got, want := reqCN.Header.Get("User-Agent"), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := reqCN.Header.Get("User-Agent"), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN UA=%q want %q", got, want)
 	}
-	if got := reqCN.Header.Get("X-IDE-Version"); got != "5.13.1" {
-		t.Errorf("CN X-IDE-Version=%q want 5.13.1", got)
+	if got := reqCN.Header.Get("X-IDE-Version"); got != "5.13.2" {
+		t.Errorf("CN X-IDE-Version=%q want 5.13.2", got)
 	}
 	if got := reqCN.Header.Get("X-Agent-Core"); got != "agent-cli" {
 		t.Errorf("CN X-Agent-Core=%q want agent-cli", got)
@@ -535,7 +535,7 @@ func TestP1_1VersionsHeadersAndOverridePriority(t *testing.T) {
 		t.Errorf("CN X-Stainless-Package-Version=%q want 7.39.0", got)
 	}
 
-	// Global：UA/X-IDE-Version 5.12.4 + CLI 2.181.0；X-Agent-Core 绝不发；X-Stainless 仍发。
+	// Global：UA/X-IDE-Version 5.12.5 + CLI 2.181.0；X-Agent-Core 绝不发；X-Stainless 仍发。
 	for _, tc := range []struct {
 		name string
 		c    *Client
@@ -546,11 +546,11 @@ func TestP1_1VersionsHeadersAndOverridePriority(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reqG := p0HeaderReq(t)
 			tc.c.ChatHeaders(reqG, global, "", ChatMeta{})
-			if got, want := reqG.Header.Get("User-Agent"), "WorkBuddy/5.12.4 WorkBuddy AI/5.12.4 CLI/2.181.0"; got != want {
+			if got, want := reqG.Header.Get("User-Agent"), "WorkBuddy/5.12.5 WorkBuddy AI/5.12.5 CLI/2.181.0"; got != want {
 				t.Errorf("Global UA=%q want %q", got, want)
 			}
-			if got := reqG.Header.Get("X-IDE-Version"); got != "5.12.4" {
-				t.Errorf("Global X-IDE-Version=%q want 5.12.4", got)
+			if got := reqG.Header.Get("X-IDE-Version"); got != "5.12.5" {
+				t.Errorf("Global X-IDE-Version=%q want 5.12.5", got)
 			}
 			if got := reqG.Header.Get("X-Agent-Core"); got != "" {
 				t.Errorf("Global 不得发 X-Agent-Core（仅 CN 发），实得 %q", got)

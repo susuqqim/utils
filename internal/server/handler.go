@@ -42,6 +42,9 @@ type Config struct {
 	// 0（默认）= 收到即停手：同一请求继续换号会被上游视为同源批量试探，
 	// 实测 6 分钟内把 3 个账号逐个连坐限制。
 	RestrictedRotateMax int
+	// RevokedRotateMax 收到 401 Session has been revoked 后还允许跨号重试的次数。
+	// 0（默认）= 收到即停手，避免把同一请求/风险继续轮转给其余健康号造成连杀。
+	RevokedRotateMax int
 	// RestrictionTTL 11140 限制的持久化时长：0 = 永久（默认，需人工解除）；
 	// >0 时按限时处理，到期自动回到可选池（旧行为，仅个别环境回退用）。
 	RestrictionTTL time.Duration
@@ -936,6 +939,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	triedCommaPaused := false
 	triedSystemAsUser := false
 	learnedSysFallback := false
+	// 会话吊销防连杀：记录本请求内已因 Session has been revoked 轮转的次数。
+	revokedRotates := 0
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：Phase 3 主刷分块与临期加权调度（已建立会话也服从主刷分块与临期加权）。
@@ -970,8 +975,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 避免继续试探把剩余账号也拖下水（实测连坐是"一个请求遍历整池"放大出来的）。
 		if h.realmPaused(acct.Realm()) {
 			st.status = http.StatusServiceUnavailable
-			lastErr = fmt.Errorf("realm %s paused after upstream account restrictions", acct.Realm())
-			log.Printf("WARN: [server] realm=%s 处于风控波次暂停中，本请求不再向该域发起上游调用", acct.Realm())
+			lastErr = fmt.Errorf("realm %s paused after upstream account restrictions/revocations", acct.Realm())
+			log.Printf("WARN: [server] realm=%s 处于风控/吊销波次暂停中，本请求不再向该域发起上游调用", acct.Realm())
 			break
 		}
 
@@ -992,6 +997,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); rerr != nil {
 				lastErr = rerr
+				if upstream.IsSessionRevoked(rerr) {
+					h.cfg.Pool.Disable(acct.UID, "session revoked (re-login required)")
+					h.noteRevocation(acct)
+					fail(acct.UID)
+					log.Printf("WARN: [pool] pre-refresh uid=%s: upstream session revoked → 立即禁用（需重新登录）: %v",
+						logfmt.UID8(acct.UID), rerr)
+					if revokedRotates >= h.cfg.RevokedRotateMax {
+						st.status = http.StatusUnauthorized
+						writeOpenAIError(w, http.StatusUnauthorized, "session_revoked",
+							"上游已吊销该账号会话（Session has been revoked），已禁用该账号并停止跨账号重试以防连杀；请检查出口 IP/代理规则或重新登录后再试。")
+						return
+					}
+					revokedRotates++
+					continue
+				}
 				var ue *upstream.Error
 				if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead {
 					// RT 已死但 AT 仍在有效期内（仅仅是"临近过期"触发了预刷新）：
@@ -1266,8 +1286,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 末端按 sawBadParams 归 400（恢复 fast-fail 之前的终态语义）。
 				sawBadParams = true
 			}
-			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
+			sessionRevoked := h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
 			fail(acct.UID)
+			if sessionRevoked {
+				h.noteRevocation(acct)
+				if revokedRotates >= h.cfg.RevokedRotateMax {
+					st.status = http.StatusUnauthorized
+					writeOpenAIError(w, http.StatusUnauthorized, "session_revoked",
+						"上游已吊销该账号会话（Session has been revoked），已禁用该账号并停止跨账号重试以防连杀；请检查出口 IP/代理规则或重新登录后再试。")
+					return
+				}
+				revokedRotates++
+			}
 			// 【P1-7】11140 账号画像风控：默认**不跨号重试**。同一请求继续换号会被上游
 			// 视为同源批量试探，把整池账号逐个连坐（实测 6 分钟内 3 个号连续被限制）。
 			if kind == upstream.ErrAccountFault && upstream.IsAccountRestricted(string(respBody)) {
@@ -1373,7 +1403,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					log.Printf("WARN: [server] stream uid=%s model=%s: 11134 供应商过载（不罚号、不冷却）payload=%s",
 						logfmt.UID8(acct.UID), bareModel, logfmt.Truncate(errFrame, 200))
 				} else if !errors.Is(serr, upstream.ErrEmptyDSMLReply) {
-					h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel)
+					if h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel) {
+						h.noteRevocation(acct)
+					}
 				}
 				st.status = http.StatusServiceUnavailable
 				log.Printf("WARN: [server] stream uid=%s model=%s: upstream error frame kind=%s payload=%s",
@@ -2008,7 +2040,7 @@ func (h *Handler) noteUpstreamSuccess(uid, stickyKey string) {
 //
 // 恢复出口：CoolSoft/CoolHard 各自到期自动恢复；熔断按其指数退避截止到期；
 // 成功（NoteSuccess）清 fails/熔断；签到解冻（ReenableIfCredits→reviveCoolingLocked）只清冷却，不动熔断。
-func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, challenge ...string) {
+func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, challenge ...string) (sessionRevoked bool) {
 	chal := ""
 	if len(challenge) > 0 {
 		chal = challenge[0]
@@ -2019,14 +2051,14 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 否则 SSE error 帧形态下第二次同模型请求会被本地判成
 		// model_unavailable(400) 不可重试，与 HTTP 路径的"可重试"语义相反。
 		if upstream.IsProviderOverload(body) {
-			return
+			return false
 		}
 		// 只跳过**路由/容量类**文案（"no available channel" 这类可能自愈的；审查 D 的 P2-9），
 		// 其余一律落负缓存 —— 222 注意**不能**反过来只认 body 里含 "11102"：ErrModelBlocked
 		// 还有 404+文案、4xx+文案族两条生产者，排除它们会让账号不被 modelCooled ⇒ 每次请求
 		// 继续烧号，且 >MaxRotate 的池对这些模型永久 503（审查 E 的 P1-2）。
 		if upstream.IsTransientModelBlock(body) {
-			return
+			return false
 		}
 		// 11102「该后端无此模型」：写 (账号, 模型) 负缓存（6h 起指数退避、封顶 24h）。
 		// 作用：后续同模型请求不再反复烧该号；ModelBlocked 因此能给出"换模型才有用"的 400
@@ -2052,7 +2084,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 				resetAt = time.Now().Add(h.softCooldown())
 			}
 			h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "14024 model pool limit")
-			return
+			return false
 		}
 		// 模型级 6004 且带「将在 … 重置」时间（issue #31）：冷却到上游明说的重置墙钟
 		// （封顶 soft_rate_max），记录触发模型 → 该账号对**其他模型**请求可豁免冷却。
@@ -2061,7 +2093,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		if modelRateLimited {
 			if resetAt, ok := upstream.ParseSoftRateReset(body); ok {
 				h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "6004 model rate limit")
-				return
+				return false
 			}
 		}
 		// 其余 soft_rate：软冷却基数来自 soft_rate（默认 600s）；同一账号连续触发时
@@ -2080,7 +2112,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			rerr := h.cfg.Upstream.RefreshAfter401(a)
 			if rerr == nil {
 				log.Printf("[pool] 401 invalid_token uid=%s → refresh 成功，账号留在池内", logfmt.UID8(uid))
-				return
+				return false
 			}
 			// 已吊销会话：上游对 refreshToken 一次性轮换，旧 RT 重放会明确返回
 			// revoked/invalid_grant 并作废整条令牌链。刷新失败时一旦识别到 revoked 特征
@@ -2094,7 +2126,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 				h.cfg.Pool.Disable(uid, "session revoked (re-login required)")
 				log.Printf("WARN: [pool] 401 uid=%s: upstream session revoked (challenge=%q) → 立即禁用（需重新登录）: %v",
 					logfmt.UID8(uid), logfmt.Truncate(chal, 120), rerr)
-				return
+				return true
 			}
 			var rue *upstream.Error
 			if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
@@ -2104,7 +2136,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 				if h.cfg.Pool.NoteSessionDead(uid) {
 					log.Printf("WARN: [pool] 401 uid=%s: 连续 %d 次 session dead — 禁用", logfmt.UID8(uid), pool.SessionDeadThreshold())
 				}
-				return
+				return false
 			}
 		}
 		h.cfg.Pool.Disable(uid, "401 invalid_token (refresh failed)")
@@ -2113,6 +2145,13 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 只做 30s 软冷却（别在同一请求里反复撞同一个边缘节点），不喂熔断、不停用。
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, 30*time.Second, "gateway 401 page")
 	case upstream.ErrSessionDead:
+		revoked := upstream.IsSessionRevoked(&upstream.Error{Msg: body, Challenge: chal}) ||
+			strings.Contains(strings.ToLower(body), "revoked") ||
+			strings.Contains(strings.ToLower(chal), "revoked")
+		if revoked {
+			h.cfg.Pool.Disable(uid, "session revoked (re-login required)")
+			return true
+		}
 		h.cfg.Pool.Disable(uid, "12153 session dead")
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
@@ -2122,7 +2161,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 11128 通道校验失败（上游认为请求不是官方客户端发出）：账号本身健康，
 		// 不冷却、不熔断、不计错，交给轮转继续；全局性通道问题由上层最终返回。
 		log.Printf("[pool] channel refused (11128) uid=%s：请求未通过通道校验，账号不罚", logfmt.UID8(uid))
-		return
+		return false
 	case upstream.ErrAccountFault:
 		// 账号级授权/配额故障按 msg 分野（口径与 Classify 的 accountFaultMarkers 一致）：
 		//   - "request illegal"（code 11140）→ 账号级**授权封禁**：软冷却到期也不会自动
@@ -2144,7 +2183,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			// 仍保留 restriction_ttl>0 的限时模式，供个别环境回退。
 			h.cfg.Pool.Restrict(uid, h.cfg.RestrictionTTL,
 				"upstream 11140: account restricted (unusual activity); appeal in WorkBuddy then click revive in panel")
-			return
+			return false
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")
 	case upstream.ErrServer:
@@ -2167,6 +2206,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	default:
 		// 其余（ErrClient/ErrNone）：只换号不罚（防雪崩），不喂熔断。
 	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -2271,6 +2311,15 @@ func stableConvID(stickyKey string) string {
 
 // noteRestriction 记录一次 11140 账号限制；同 realm 在窗口内达到阈值时暂停该域一段时间。
 func (h *Handler) noteRestriction(a *auth.Auth) {
+	h.noteRealmWave(a, "限制（11140）")
+}
+
+// noteRevocation 记录一次 401 Session has been revoked 会话吊销；同 realm 在窗口内达到阈值时暂停该域。
+func (h *Handler) noteRevocation(a *auth.Auth) {
+	h.noteRealmWave(a, "吊销会话（Session has been revoked）")
+}
+
+func (h *Handler) noteRealmWave(a *auth.Auth, reason string) {
 	if a == nil {
 		return
 	}
@@ -2297,8 +2346,8 @@ func (h *Handler) noteRestriction(a *auth.Auth) {
 	}
 	h.realmPausedUntil[realm] = now.Add(h.cfg.RestrictionPause)
 	h.restrictHits[realm] = nil
-	log.Printf("WARN: [server] realm=%s 在 %s 内已有 %d 个账号被上游限制 ⇒ 整池暂停 %s（避免继续试探连坐）",
-		realm, h.cfg.RestrictionWaveWindow, len(kept), h.cfg.RestrictionPause)
+	log.Printf("WARN: [server] realm=%s 在 %s 内已有 %d 个账号被上游%s ⇒ 整池暂停 %s（避免继续试探连杀）",
+		realm, h.cfg.RestrictionWaveWindow, len(kept), reason, h.cfg.RestrictionPause)
 }
 
 // realmPaused 报告该 realm 是否处于风控波次暂停中。

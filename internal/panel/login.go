@@ -11,6 +11,7 @@ package panel
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -29,10 +32,11 @@ import (
 const (
 	upstreamBaseCN      = "https://copilot.tencent.com"
 	upstreamBaseGlobal  = "https://www.workbuddy.ai"
-	clientUA            = "CLI/2.63.2 CodeBuddy/2.63.2"
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
 )
+
+var cnDevFallbackSeq atomic.Uint64
 
 // loginEndpoints 按 realm 返回设备授权三端点（auth/state、token、account）+ Origin。
 // realm=="global" → 国际版（workbuddy.ai 同域）；cn/非法/缺省 → CN（零回归）。
@@ -54,35 +58,72 @@ func loginEndpoints(realm string) (state, token, account, origin string) {
 // loginHTTP 设备授权专用 client：短超时、无 cookie（每请求携带 state，无会话态）。
 var loginHTTP = &http.Client{Timeout: 30 * time.Second}
 
+// loginClient 返回面板 OAuth 请求使用的 HTTP client；配置了 LoginTransport 时
+// 复用该 Transport（与主站出站代理同出口），否则回落全局 loginHTTP。
+func (p *Panel) loginClient() *http.Client {
+	if p != nil && p.cfg.LoginTransport != nil {
+		return &http.Client{Timeout: 30 * time.Second, Transport: p.cfg.LoginTransport}
+	}
+	return loginHTTP
+}
+
+func loginUAForOrigin(origin string) string {
+	if origin == originRefererGlobal {
+		return upstream.DefaultLoginUA("global")
+	}
+	return upstream.DefaultLoginUA("cn")
+}
+
 func commonHeaders(req *http.Request, origin string) {
+	commonHeadersWithDevice(req, origin, "", "")
+}
+
+func commonHeadersWithDevice(req *http.Request, origin, deviceID, deviceName string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", clientUA)
-	// 国内版 5.13.1 桌面端发起授权时会带上设备三头（服务端据此做设备会话归属）。
+	req.Header.Set("User-Agent", loginUAForOrigin(origin))
+	// 国内版桌面端发起授权时会带上设备三头（服务端据此做设备会话归属）。
 	// global 域官方 web 链路不带，故只对 CN Origin 补，保持 global 零回归。
 	if origin == originRefererCN {
-		dev := cnDeviceID()
-		req.Header.Set("X-Device-Id", dev)
-		req.Header.Set("X-Channel-Device-Id", dev)
-		req.Header.Set("X-Device-Name", "MacBook%20Pro")
+		if deviceID == "" {
+			deviceID = newCNDeviceID()
+		}
+		if deviceName == "" {
+			deviceName = cnDeviceNameFor(runtime.GOOS)
+		}
+		req.Header.Set("X-Device-Id", deviceID)
+		req.Header.Set("X-Channel-Device-Id", deviceID)
+		req.Header.Set("X-Device-Name", deviceName)
 	}
 }
 
-// cnDeviceID 由主机名稳定派生的设备标识（小写 UUID v4 形态）。
-//
-// 官方桌面端的 X-Device-Id / X-Channel-Device-Id 是同一台机器上稳定不变的
-// UUID v4；面板进程内没有持久化设备标识，用主机名做确定性派生：同一主机每次
-// 启动一致、不同主机不撞。auth/state 阶段还没有 state 可用，所以取主机维度。
-func cnDeviceID() string {
-	host, _ := os.Hostname()
-	sum := sha256.Sum256([]byte("workbuddy2api-device:" + host))
-	b := sum[:16]
+// newCNDeviceID 为每次 CN OAuth 会话生成独立的随机小写 RFC 4122 UUID v4。
+// 同一授权流的 auth/state → auth/token → login/account 复用同一个，
+// 不同账号/不同登录互不撞车（避免多号共享同一主机派生 ID 被服务端强关联）。
+func newCNDeviceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("wb2a-dev:%d:%d", time.Now().UnixNano(), cnDevFallbackSeq.Add(1))))
+		copy(b[:], sum[:16])
+	}
 	b[6] = (b[6] & 0x0f) | 0x40 // version 4
 	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// cnDeviceNameFor 按宿主平台返回通用 URL 编码设备名（绝不泄漏真实主机名）。
+func cnDeviceNameFor(goos string) string {
+	switch goos {
+	case "windows":
+		return "Windows%20PC"
+	case "darwin":
+		return "MacBook%20Pro"
+	default:
+		return "Linux%20PC"
+	}
 }
 
 // validUID 校验上游返回的 uid 是否可安全用于拼文件名。
@@ -111,15 +152,26 @@ type apiEnvelope struct {
 
 // doJSON 发一次 JSON 请求并解信封。origin 为 Origin/Referer 基础域（随 realm 切）。
 func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json.RawMessage, int, error) {
+	return doJSONWithClientDevice(loginHTTP, method, fullURL, bearer, body, origin, "", "")
+}
+
+func doJSONWithClient(client *http.Client, method, fullURL, bearer string, body io.Reader, origin string) (json.RawMessage, int, error) {
+	return doJSONWithClientDevice(client, method, fullURL, bearer, body, origin, "", "")
+}
+
+func doJSONWithClientDevice(client *http.Client, method, fullURL, bearer string, body io.Reader, origin, deviceID, deviceName string) (json.RawMessage, int, error) {
+	if client == nil {
+		client = loginHTTP
+	}
 	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
 		return nil, 0, err
 	}
-	commonHeaders(req, origin)
+	commonHeadersWithDevice(req, origin, deviceID, deviceName)
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := loginHTTP.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -153,7 +205,12 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	epState, _, _, origin := loginEndpoints(realm)
-	data, status, err := doJSON(http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin)
+	devID, devName := "", ""
+	if realm != "global" {
+		devID = newCNDeviceID()
+		devName = cnDeviceNameFor(runtime.GOOS)
+	}
+	data, status, err := doJSONWithClientDevice(p.loginClient(), http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin, devID, devName)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -173,7 +230,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			delete(p.logins, s)
 		}
 	}
-	p.logins[st.State] = loginSession{created: time.Now(), realm: realm}
+	p.logins[st.State] = loginSession{created: time.Now(), realm: realm, deviceID: devID, deviceName: devName}
 	p.loginMu.Unlock()
 	log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm})
@@ -203,7 +260,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
-	tokRaw, _, err := doJSON(http.MethodGet, epToken+state, "", nil, origin)
+	tokRaw, _, err := doJSONWithClientDevice(p.loginClient(), http.MethodGet, epToken+state, "", nil, origin, sess.deviceID, sess.deviceName)
 	if err != nil {
 		// pending / 未完成：面板前端继续轮询。
 		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
@@ -226,7 +283,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	if acctRaw, _, err := doJSON(http.MethodGet, epAcct+state, tok.AccessToken, nil, origin); err == nil {
+	if acctRaw, _, err := doJSONWithClientDevice(p.loginClient(), http.MethodGet, epAcct+state, tok.AccessToken, nil, origin, sess.deviceID, sess.deviceName); err == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 	if acct.UID == "" {

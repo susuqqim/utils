@@ -41,7 +41,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.11.37-panel"
+const appVersion = "1.11.38-panel"
 
 // restartHidden 为真时（托盘模式），重启子进程用 CREATE_NO_WINDOW 拉起，
 // 避免新控制台闪窗；仅 Windows 生效（见 restart_windows.go）。
@@ -325,6 +325,16 @@ func main() {
 	up.ChatBaseGlobal = cfg.Global.ChatBase
 	up.BillingBaseGlobal = cfg.Global.BillingBase
 	up.GlobalEnabled = cfg.Global.Enabled
+	if cfg.Upstream.ProxyURL != "" {
+		parsedProxy, perr := upstream.ParseProxyURL(cfg.Upstream.ProxyURL)
+		if perr != nil {
+			log.Fatalf("upstream.proxy_url 非法: %v", perr)
+		}
+		if perr := up.SetProxyURL(cfg.Upstream.ProxyURL); perr != nil {
+			log.Fatalf("配置出站代理失败: %v", perr)
+		}
+		log.Printf("upstream: 已启用出站代理 %s", parsedProxy.Redacted())
+	}
 
 	sch := scheduler.New(scheduler.Config{
 		Pool:                   p,
@@ -525,10 +535,15 @@ func main() {
 		log.Printf("[selfupdate] 启动对账: stage=%s from=%s to=%s err=%s", st.Stage, st.From, st.To, st.Error)
 	}
 
+	var loginTransport http.RoundTripper
+	if cfg.Upstream.ProxyURL != "" {
+		loginTransport = up.HTTP.Transport
+	}
 	pn := panel.New(panel.Config{
 		Pool:           p,
 		Usage:          rec,
 		Upstream:       up,
+		LoginTransport: loginTransport,
 		Scheduler:      sch,
 		AuthDir:        cfg.AuthDir,
 		APIKey:         cfg.APIKey,
@@ -661,6 +676,7 @@ func main() {
 		PromptMode:   cfg.Prompt.Mode,
 		// 【P1-7】上游风控限制防连坐
 		RestrictedRotateMax:   cfg.Pool.RestrictedRotateMax,
+		RevokedRotateMax:      cfg.Pool.RevokedRotateMax,
 		RestrictionTTL:        cfg.RestrictionTTLD,
 		RestrictionWaveWindow: cfg.RestrictionWaveWinD,
 		RestrictionWaveMin:    cfg.Pool.RestrictionWaveMin,
@@ -1044,6 +1060,9 @@ var restartFields = []restartField{
 	{"upstream.passthrough_ip", func(o, n *Config) bool {
 		return o.Upstream.PassthroughIP != n.Upstream.PassthroughIP
 	}},
+	{"upstream.proxy_url", func(o, n *Config) bool {
+		return o.Upstream.ProxyURL != n.Upstream.ProxyURL
+	}},
 	// 托盘在启动时创建，无法运行中热插拔。
 	{"ui.tray", func(o, n *Config) bool { return trayValue(o) != trayValue(n) }},
 	// Redis 存储在启动时按 upstash 配置构造。
@@ -1063,6 +1082,9 @@ var restartFields = []restartField{
 	// 静默不生效会让用户以为已经收紧/放宽。
 	{"pool.restricted_rotate_max", func(o, n *Config) bool {
 		return o.Pool.RestrictedRotateMax != n.Pool.RestrictedRotateMax
+	}},
+	{"pool.revoked_rotate_max", func(o, n *Config) bool {
+		return o.Pool.RevokedRotateMax != n.Pool.RevokedRotateMax
 	}},
 	{"pool.restriction_ttl", func(o, n *Config) bool { return o.RestrictionTTLD != n.RestrictionTTLD }},
 	{"pool.restriction_wave_window", func(o, n *Config) bool {

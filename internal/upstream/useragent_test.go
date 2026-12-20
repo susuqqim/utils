@@ -21,7 +21,7 @@ func (t uaCaptureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // TestUserAgentDefaultEmptyKeepsClientUA 默认（UserAgent/client_name 空）行为：
 // chat/refresh 路径 UA=默认 WorkBuddy 三段式；billing 路径（report/travel/balance）
-// 不设 UA 头（保持现状，Go 客户端自带默认 UA）。
+// 默认也发送单段 WorkBuddy/<ver>（杜绝 Go-http-client 裸奔）。
 func TestUserAgentDefaultEmptyKeepsClientUA(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -47,7 +47,7 @@ func TestUserAgentDefaultEmptyKeepsClientUA(t *testing.T) {
 			call: func(c *Client) error {
 				return c.ReportChatActivity(&auth.Auth{AccessToken: "at", UID: "u1"}, "cid", "")
 			},
-			wantUA: "",
+			wantUA: billingUAWorkBuddy,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,10 +160,10 @@ func TestFetchModelsUsesConfiguredUA(t *testing.T) {
 // --- A 段：UA 对齐官方 WorkBuddy 三段式 ---
 
 const (
-	defaultUAString      = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
+	defaultUAString      = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
 	explicitString       = "MyCustomAgent/3.1"
 	clientVerUAString    = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.185.0"
-	billingUAWorkBuddy   = "WorkBuddy/5.13.1"
+	billingUAWorkBuddy   = "WorkBuddy/5.13.2"
 	billingUACustomVer   = "WorkBuddy/6.0.0"
 	billingUAAgentString = "BillingAgent/1"
 )
@@ -302,8 +302,8 @@ func TestBillingUA_WhenClientNameSet(t *testing.T) {
 	}
 }
 
-// TestBillingUA_WhenClientNameEmpty client_name 空 = 保持现状：不设 UA（Go 默认 UA），
-// 即使 version 配置了也不上 UA。
+// TestBillingUA_WhenClientNameEmpty client_name 空时同样发送单段 WorkBuddy/<ver>
+// （杜绝计费/签到/余额链路回退 Go-http-client）；自定义 version 与默认版本均生效，nil Client 安全。
 func TestBillingUA_WhenClientNameEmpty(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	var ua string
@@ -315,16 +315,23 @@ func TestBillingUA_WhenClientNameEmpty(t *testing.T) {
 		})},
 		ChatBaseCN:    "https://chat.example",
 		BillingBaseCN: "https://billing.example",
-		ClientVersion: "6.0.0", // 配置了版本但 client_name 空 → 仍不设 UA
+		ClientVersion: "6.0.0", // client_name 空时仍按 client_version 发送单段 WorkBuddy UA
 	}
 	if _, _, err := c.UserResource(a); err != nil {
 		t.Errorf("userResource: %v", err)
 	}
-	if ua != "" {
-		t.Errorf("billing UA = %q want empty (client_name unset)", ua)
+	if ua != billingUACustomVer {
+		t.Errorf("billing UA = %q want %q (client_name unset)", ua, billingUACustomVer)
 	}
-	if got := c.billingUA(); got != "" {
-		t.Errorf("billingUA() = %q want empty", got)
+	if got := c.billingUA(); got != billingUACustomVer {
+		t.Errorf("billingUA() = %q want %q", got, billingUACustomVer)
+	}
+	if got := (&Client{}).billingUA(); got != billingUAWorkBuddy {
+		t.Errorf("default billingUA() = %q want %q", got, billingUAWorkBuddy)
+	}
+	var nilClient *Client
+	if got := nilClient.billingUA(); got != billingUAWorkBuddy {
+		t.Errorf("nil Client billingUA() = %q want %q", got, billingUAWorkBuddy)
 	}
 }
 

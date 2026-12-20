@@ -264,6 +264,9 @@ type Config struct {
 		// PassthroughIP 是否透传客户端 IP（X-Forwarded-For/X-Real-IP 首段）给上游。
 		// 缺省 false（反代安全边界：不把内网/代理 IP 暴露给上游）；true 才透传。
 		PassthroughIP bool `json:"passthrough_ip"`
+		// ProxyURL 出站代理地址（可选，支持 http:// / https:// / socks5:// / socks5h://）。
+		// 空 = 沿用环境变量（HTTPS_PROXY / HTTP_PROXY）；非空时同时作用于对话、刷新、计费与 OAuth 登录。
+		ProxyURL string `json:"proxy_url"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -313,6 +316,7 @@ type Config struct {
 		BreakerCooldownMax string `json:"breaker_cooldown_max"` // 指数退避封顶，默认 "6h"
 		// 【P1-7】上游风控限制（11140 账号画像风控）防连坐三件套
 		RestrictedRotateMax   int     `json:"restricted_rotate_max"`   // 0（默认）= 收到 11140 即停手，不跨号重试
+		RevokedRotateMax      int     `json:"revoked_rotate_max"`      // 0（默认）= 收到 401 Session has been revoked 即停手，不跨号连杀
 		RestrictionTTL        string  `json:"restriction_ttl"`         // 11140 限制时长，默认 "0"=永久（需人工解冻）；>0 为旧限时行为
 		RestrictionWaveWindow string  `json:"restriction_wave_window"` // 波次统计窗口，默认 "15m"
 		RestrictionWaveMin    int     `json:"restriction_wave_min"`    // 窗口内被限制多少个号触发整池暂停，默认 2
@@ -686,6 +690,14 @@ func applyEnv(c *Config) {
 			c.Upstream.PassthroughIP = b
 		}
 	}
+	if v := os.Getenv("WB2A_UPSTREAM_PROXY_URL"); v != "" {
+		c.Upstream.ProxyURL = v
+	}
+	if v := os.Getenv("WB2A_REVOKED_ROTATE_MAX"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Pool.RevokedRotateMax = n
+		}
+	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Features.SanitizeBlacklistFingerprints = b
@@ -784,6 +796,13 @@ func (c *Config) normalize() error {
 	}
 	if c.SoftRateMaxDur < 0 {
 		return fmt.Errorf("cooldown.soft_rate_max: %s 非法（不能为负）", c.Cooldown.SoftRateMax)
+	}
+	c.Upstream.ProxyURL = strings.TrimSpace(c.Upstream.ProxyURL)
+	if _, err := upstream.ParseProxyURL(c.Upstream.ProxyURL); err != nil {
+		return fmt.Errorf("upstream.proxy_url: %w", err)
+	}
+	if c.Pool.RevokedRotateMax < 0 {
+		return fmt.Errorf("pool.revoked_rotate_max: %d 非法（不能为负）", c.Pool.RevokedRotateMax)
 	}
 	// 【P1-7】风控限制相关默认值（空 = 默认；非法值报错，与其它时长同口径）
 	if c.Pool.RestrictionTTL == "" {

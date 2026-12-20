@@ -32,6 +32,7 @@ import (
 	"time"
 
 	auth2 "workbuddy2api/internal/auth"
+	"workbuddy2api/internal/upstream"
 )
 
 // 上游常量：CN → copilot.tencent.com（Origin 为 codebuddy.cn）；global → www.workbuddy.ai
@@ -39,7 +40,6 @@ import (
 const (
 	upstreamBaseCN      = "https://copilot.tencent.com"
 	upstreamBaseGlobal  = "https://www.workbuddy.ai"
-	clientUA            = "CLI/2.63.2 CodeBuddy/2.63.2"
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
 )
@@ -74,13 +74,18 @@ func realmConfig(realm string) (base, origin string) {
 // commonHeaders 按 origin 设置通用请求头（Origin/Referer 随 realm 变化）。
 // 返回 func(*http.Request)，由调用方按 realm 选定的 origin 构造一次后复用。
 func commonHeaders(origin string) func(*http.Request) {
+	realm := "cn"
+	if origin == originRefererGlobal {
+		realm = "global"
+	}
+	ua := upstream.DefaultLoginUA(realm)
 	return func(req *http.Request) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/plain, */*")
 		req.Header.Set("X-Requested-With", "XMLHttpRequest")
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Referer", origin+"/")
-		req.Header.Set("User-Agent", clientUA)
+		req.Header.Set("User-Agent", ua)
 	}
 }
 

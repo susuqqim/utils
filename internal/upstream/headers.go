@@ -15,20 +15,20 @@ const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `WorkBuddy/<ver>` 与
 	// 白名单头组的 X-IDE-Version）。对齐官方 WorkBuddy Desktop **CN** 分发包版本
 	// （/tmp/wb-ua-fp/step1-fingerprint.md §1.2：WORKBUDDY_CLIENT_VERSION = 桌面端
-	// package.json version，即分发包自身版本）。5.13.1 = 2026-12 官方国内版最新版
-	// （5.13.1.46203104）。global 账号不用这个值，见 defaultClientVersionGlobal /
+	// package.json version，即分发包自身版本）。5.13.2 = 2026-12 官方国内版最新版。
+	// global 账号不用这个值，见 defaultClientVersionGlobal /
 	// clientVersionFor。config upstream.client_version 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.13.1"
+	defaultClientVersion = "5.13.2"
 	// defaultClientVersionGlobal 国际版（realm=global）桌面端版本段。官方全球包与
-	// 国内包分开发版、版本号不齐（国际版 5.12.4 稍落后国内 5.13.1），UA 里的
+	// 国内包分开发版、版本号不齐（国际版 5.12.5 稍落后国内 5.13.2），UA 里的
 	// `WorkBuddy/<ver>` 与 `WorkBuddy AI/<ver>` 两段都用它。
-	defaultClientVersionGlobal = "5.12.4"
+	defaultClientVersionGlobal = "5.12.5"
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐官方内置 CLI
 	// （step1 §1.4：cli/package.json publishConfig.customPackage version
-	// → resolveBundledCliUserAgent() 返回 CLI/<ver>）。2.185.0 = 国内版 5.13.1
+	// → resolveBundledCliUserAgent() 返回 CLI/<ver>）。2.185.0 = 国内版 5.13.2
 	// 内置 CLI 版本；config upstream.cli_version 可覆盖（空 = 内置默认）。
 	defaultCliVersion = "2.185.0"
-	// defaultCliVersionGlobal 国际版内置 CLI 版本（国际版 5.12.4 内置 CLI 2.181.0）。
+	// defaultCliVersionGlobal 国际版内置 CLI 版本（国际版 5.12.5 内置 CLI 2.181.0）。
 	defaultCliVersionGlobal = "2.181.0"
 	// defaultStainlessPackageVersion 官方对话请求携带的 OpenAI Node SDK
 	// X-Stainless-Package-Version 版本（CN 与 Global 对话路径均注入）。
@@ -201,12 +201,17 @@ func (c *Client) userAgent(a *auth.Auth) string {
 // 语义对齐官方 application-manifest.js:27590-27601（banner 白名单接口显式头组）：
 // 这类接口用单段 `WorkBuddy/<clientVersion>`（不带 CLI 段——官方 banner 显式覆写 UA
 // 为 `WorkBuddy/<pkgVer>`，RestOperations 层的 CLI 扩展段被业务层固化覆盖掉）。
-// 仅当 client_name 配置（非空）才生效；未配保持现状（BillingHeaders 不设 UA，Go 默认 UA）。
+// 默认即生效（不再要求先配置 client_name），杜绝计费/签到/保活路径裸发 Go-http-client。
 func (c *Client) billingUAFor(a *auth.Auth) string {
-	if c == nil || c.ClientName == "" {
-		return ""
-	}
 	return "WorkBuddy/" + c.clientVersionFor(a)
+}
+
+// DefaultLoginUA 返回按 realm 对齐官方当前版本的出站 UA，供 panel 与 cmd/login 复用，避免硬编码漂移。
+func DefaultLoginUA(realm string) string {
+	if strings.EqualFold(strings.TrimSpace(realm), "global") {
+		return "WorkBuddy/" + defaultClientVersionGlobal + " WorkBuddy AI/" + defaultClientVersionGlobal + " CLI/" + defaultCliVersionGlobal
+	}
+	return "WorkBuddy/" + defaultClientVersion + " WorkBuddy/" + defaultClientVersion + " CLI/" + defaultCliVersion
 }
 
 // billingUA 无账号上下文的 billing UA（CN 形态，零回归兼容既有调用/测试）。

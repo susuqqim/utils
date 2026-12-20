@@ -1,7 +1,7 @@
 // ua_version_realm_test.go 出站 UA / 身份头版本段的**域自适应**断言。
 //
 // 背景（2026-12 版本对齐）：官方国内版与国际版是两条独立发版线，版本号不齐 ——
-// CN 桌面端 5.13.1（内置 CLI 2.185.0）、global 桌面端 5.12.4（内置 CLI 2.181.0）。用国际版
+// CN 桌面端 5.13.2（内置 CLI 2.185.0）、global 桌面端 5.12.5（内置 CLI 2.181.0）。用国际版
 // 版本号冒充国内客户端（或反之）会让 UA 与账号所属渠道对不上，是上游风控噪音源，
 // 因此版本段必须按 realm 取（clientVersionFor / cliVersionFor），并保证 UA 与 X-IDE-Version 同域同值。
 package upstream
@@ -23,7 +23,7 @@ func cnAuthForTest() *auth.Auth {
 }
 
 // TestClientVersionForRealm 版本段的域分流 + 覆盖优先级：
-// 显式 ClientVersion > global 默认 5.12.4 > CN 默认 5.13.1；nil Client / nil Auth 不 panic。
+// 显式 ClientVersion > global 默认 5.12.5 > CN 默认 5.13.2；nil Client / nil Auth 不 panic。
 func TestClientVersionForRealm(t *testing.T) {
 	var nilClient *Client
 	for _, tc := range []struct {
@@ -32,15 +32,15 @@ func TestClientVersionForRealm(t *testing.T) {
 		a    *auth.Auth
 		want string
 	}{
-		{"nil_both", nilClient, nil, "5.13.1"},
-		{"nil_auth", &Client{}, nil, "5.13.1"},
-		{"cn", &Client{}, cnAuthForTest(), "5.13.1"},
-		{"global", &Client{}, globalAuthForTest(), "5.12.4"},
-		{"global_codebuddy_ai", &Client{}, &auth.Auth{UID: "g2", Domain: "codebuddy.ai"}, "5.12.4"},
+		{"nil_both", nilClient, nil, "5.13.2"},
+		{"nil_auth", &Client{}, nil, "5.13.2"},
+		{"cn", &Client{}, cnAuthForTest(), "5.13.2"},
+		{"global", &Client{}, globalAuthForTest(), "5.12.5"},
+		{"global_codebuddy_ai", &Client{}, &auth.Auth{UID: "g2", Domain: "codebuddy.ai"}, "5.12.5"},
 		{"override_cn", &Client{ClientVersion: "6.0.0"}, cnAuthForTest(), "6.0.0"},
 		{"override_global", &Client{ClientVersion: "6.0.0"}, globalAuthForTest(), "6.0.0"},
-		{"nil_client_cn", nilClient, cnAuthForTest(), "5.13.1"},
-		{"nil_client_global", nilClient, globalAuthForTest(), "5.12.4"},
+		{"nil_client_cn", nilClient, cnAuthForTest(), "5.13.2"},
+		{"nil_client_global", nilClient, globalAuthForTest(), "5.12.5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.c.clientVersionFor(tc.a); got != tc.want {
@@ -49,15 +49,15 @@ func TestClientVersionForRealm(t *testing.T) {
 		})
 	}
 	// 常量本身即官方当前分发包版本（改版本必须同时改断言，防"只改常量不改行为"）。
-	if defaultClientVersion != "5.13.1" || defaultClientVersionGlobal != "5.12.4" ||
+	if defaultClientVersion != "5.13.2" || defaultClientVersionGlobal != "5.12.5" ||
 		defaultCliVersion != "2.185.0" || defaultCliVersionGlobal != "2.181.0" {
-		t.Errorf("版本常量 = %q/%q/%q/%q want 5.13.1/5.12.4/2.185.0/2.181.0",
+		t.Errorf("版本常量 = %q/%q/%q/%q want 5.13.2/5.12.5/2.185.0/2.181.0",
 			defaultClientVersion, defaultClientVersionGlobal, defaultCliVersion, defaultCliVersionGlobal)
 	}
 }
 
-// TestUARealmVersionsThroughChatHeaders ChatHeaders 实际出站头：CN → 5.13.1，
-// global → 5.12.4，且 X-IDE-Version 与 UA 版本段一致（自洽，不混搭）。
+// TestUARealmVersionsThroughChatHeaders ChatHeaders 实际出站头：CN → 5.13.2，
+// global → 5.12.5，且 X-IDE-Version 与 UA 版本段一致（自洽，不混搭）。
 func TestUARealmVersionsThroughChatHeaders(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -65,8 +65,8 @@ func TestUARealmVersionsThroughChatHeaders(t *testing.T) {
 		wantUA  string
 		wantVer string
 	}{
-		{"cn", cnAuthForTest(), defaultUAString, "5.13.1"},
-		{"global", globalAuthForTest(), globalUAString, "5.12.4"},
+		{"cn", cnAuthForTest(), defaultUAString, "5.13.2"},
+		{"global", globalAuthForTest(), globalUAString, "5.12.5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := mustRequest(t)
@@ -108,18 +108,44 @@ func TestUAExplicitOverrideWinsBothRealms(t *testing.T) {
 	}
 }
 
-// TestBillingUARealmVersion billing/checkin 单段 UA 同样按域取版本段。
+// TestBillingUARealmVersion billing/checkin 单段 UA 同样按域取版本段（无论是否配置 ClientName）。
 func TestBillingUARealmVersion(t *testing.T) {
-	c := &Client{ClientName: "WorkBuddy"}
-	if got := c.billingUAFor(cnAuthForTest()); got != "WorkBuddy/5.13.1" {
-		t.Errorf("billingUAFor(cn) = %q want WorkBuddy/5.13.1", got)
+	for _, tc := range []struct {
+		name string
+		c    *Client
+	}{
+		{"client_name_set", &Client{ClientName: "WorkBuddy"}},
+		{"client_name_empty", &Client{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.c.billingUAFor(cnAuthForTest()); got != "WorkBuddy/5.13.2" {
+				t.Errorf("billingUAFor(cn) = %q want WorkBuddy/5.13.2", got)
+			}
+			if got := tc.c.billingUAFor(globalAuthForTest()); got != "WorkBuddy/5.12.5" {
+				t.Errorf("billingUAFor(global) = %q want WorkBuddy/5.12.5", got)
+			}
+			// 无账号上下文的老入口保持 CN 形态（零回归）。
+			if got := tc.c.billingUA(); got != "WorkBuddy/5.13.2" {
+				t.Errorf("billingUA() = %q want WorkBuddy/5.13.2", got)
+			}
+		})
 	}
-	if got := c.billingUAFor(globalAuthForTest()); got != "WorkBuddy/5.12.4" {
-		t.Errorf("billingUAFor(global) = %q want WorkBuddy/5.12.4", got)
-	}
-	// 无账号上下文的老入口保持 CN 形态（零回归）。
-	if got := c.billingUA(); got != "WorkBuddy/5.13.1" {
-		t.Errorf("billingUA() = %q want WorkBuddy/5.13.1", got)
+}
+
+// TestDefaultLoginUA DefaultLoginUA 按 realm 返回与主路同源的官方 UA（含空白与大小写规范化）。
+func TestDefaultLoginUA(t *testing.T) {
+	for _, tc := range []struct {
+		realm string
+		want  string
+	}{
+		{"cn", defaultUAString},
+		{"", defaultUAString},
+		{"global", globalUAString},
+		{" GLOBAL ", globalUAString},
+	} {
+		if got := DefaultLoginUA(tc.realm); got != tc.want {
+			t.Errorf("DefaultLoginUA(%q) = %q want %q", tc.realm, got, tc.want)
+		}
 	}
 }
 
