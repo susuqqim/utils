@@ -467,6 +467,35 @@ func (p *Pool) Add(a *auth.Auth) {
 	p.upsertLocked(a)
 }
 
+// InstallLogin and SaveRefresh share the pool lock so a late refresh cannot
+// overwrite a new login. No network operation runs under this lock.
+func (p *Pool) InstallLogin(a *auth.Auth) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := a.SaveAtomic(); err != nil {
+		return err
+	}
+	p.upsertLocked(a)
+	return nil
+}
+
+func (p *Pool) SaveRefresh(a *auth.Auth) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.byUID[a.UID]
+	if e == nil || e.a != a || e.disabled {
+		return fmt.Errorf("session no longer active")
+	}
+	return a.SaveAtomic()
+}
+
+func (p *Pool) CurrentLogin(a *auth.Auth) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.byUID[a.UID]
+	return e != nil && e.a == a && !e.disabled
+}
+
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
 // 剔除结果持久化回 state.json，避免已删账号在下次启动时被 load() 复活。
 func (p *Pool) SyncToDir(auths []*auth.Auth) {

@@ -204,10 +204,78 @@ go((location.hash || '#accounts').slice(1) in TITLES ? (location.hash || '#accou
 /* ── 账号池 ───────────────────────────────────────────────────────── */
 function renderAccounts(list) { renderAccCards(list); }
 
+function renderLoginActivity(d) {
+  const box = $('loginRows'), summary = $('loginSummary');
+  if (!box || !summary) return;
+  const logins = d.login_activity || {};
+  const date = value => {
+    const t = new Date(value).getTime();
+    return t > 0 ? new Date(t).toLocaleString('zh-CN', {hour12:false}) : '暂无记录';
+  };
+  let total = 0, merged = 0, stale = 0;
+  const rows = (d.accounts || []).map(a => {
+    const view = logins[a.uid];
+    if (!view || !view.refresh) return '';
+    const r = view.refresh;
+    total += r.attempts;
+    merged += r.joined + r.cached;
+    stale += r.stale;
+    const warn = a.disabled || a.renew_dead || view.consecutive > 0;
+    const name = String(a.uid).slice(0,8);
+    const latest = r.at ? r.last + ' · ' + date(r.at*1000) : '本次登录尚无刷新';
+    return '<article><div class="ls"><strong>' + esc(name) + '</strong><span class="' + (warn?'alarm':'') + '">' + esc(view.state) + '</span></div>' +
+      '<div>刷新 ' + Number(r.attempts) + ' 次 · 等待共享 ' + Number(r.joined) + ' · 命中缓存 ' + Number(r.cached) + ' · 迟到 ' + Number(r.stale) + '</div>' +
+      '<div>连续失败 ' + Number(view.consecutive) + ' / ' + Number(view.threshold) + ' · 设备凭据 ' + esc(view.device) + '</div>' +
+      '<small>' + esc(latest) + '</small><small>聊天成功 ' + esc(date(a.last_success)) +
+      '</small><small>余额同步 ' + esc(date(a.last_resource_sync)) + '</small></article>';
+  });
+  box.innerHTML = rows.join('') || '<small>暂无账号记录</small>';
+  summary.textContent = '登录与刷新诊断 · 刷新 ' + total + ' 次 · 复用 ' + merged + ' 次 · 忽略迟到响应 ' + stale + ' 次';
+}
+
+function renderMonitor(d) {
+  renderLoginActivity(d);
+  const box = $('monitorBox'), m = d.monitor;
+  if (!box || !m) return;
+  box.hidden = false;
+  const ms = n => n == null || n < 0 ? '—' : n < 1000 ? n + ' ms' : (n/1000).toFixed(2) + ' s';
+  const at = v => new Date(v).toLocaleString('zh-CN',{hour12:false});
+  const events = m.Events || [], slow = m.Slow || [], rows = m.Network || [];
+  const timing = t => '连接就绪 ' + ms(t.Connected) + (t.Reused?'（复用）':'') + ' · 发完 ' + ms(t.Written) + ' · 首字节 ' + ms(t.First);
+  const last = m.Last || slow[0];
+  $('monitorLatency').innerHTML = last ? '<b>' + esc(last.Model) + ' · ' + ms(last.Elapsed) + '</b><br>' +
+    esc(last.Reason) + (last.Pending?'（仍在等待或未记录结束）':'') + '<small>' + esc(at(last.At)) + ' · ' + esc(timing(last)) + '</small>' :
+    '<b>等待聊天请求</b><small>仅观察现有流量，不发送测试对话</small>';
+  $('monitorNetwork').innerHTML = '<b>腾讯站点首字节</b><br>' + (rows.length ? rows.map(r => esc(r.Route) + ' ' + esc(r.Error || (ms(r.First)+' · HTTP '+r.Status))).join(' ／ ') +
+    '<small>' + esc(at(m.LastProbe)) + ' · 不含模型处理</small>' : '暂无测速记录');
+  const disabled = (d.accounts || []).filter(a=>a.disabled).length;
+  $('monitorPool').innerHTML = '<b>' + Number(d.healthy) + ' 个健康 · ' + disabled + ' 个禁用</b><br>' +
+    (events.length ? '<span class="alarm">' + esc(events[0].Account+' '+events[0].Change) + '</span><small>'+esc(at(events[0].At))+'</small>' : '尚未检测到状态变化') +
+    '<small>每 5 秒检查本地状态</small>';
+  const b = $('checkNetwork');
+  b.disabled = m.Checking || m.Next > 0;
+  b.textContent = m.Checking ? '测速中…' : m.Next > 0 ? m.Next + ' 秒后可测速' : '网络测速';
+  $('monitorSummary').textContent = '监控记录 · 慢请求 ' + slow.length + ' · 账号变化 ' + events.length + ' · 认证事件 ' + (m.Auth||[]).length;
+  const evidence = t => (t.Network || []).length ? ' · '+at(t.ProbeAt)+' 测速 '+t.Network.map(r=>r.Route+' '+(r.Error || ms(r.First))).join(' / ') : '';
+  const history = rows.map(r=>r.Route+' · DNS '+ms(r.DNS)+' · TCP '+ms(r.TCP)+' · TLS '+ms(r.TLS)+' · 首字节 '+ms(r.First))
+    .concat(['以上为最近一次测速的累计时间，代理线路的 TCP 耗时仅到本机代理。'],
+      (m.Auth||[]).map(e=>at(e.At)+' · '+e.Account+' · '+e.Change),
+      events.map(e=>at(e.At)+' · '+e.Account+' · '+e.Change),
+      slow.map(t=>at(t.At)+' · '+t.Model+' · '+t.Account+' · '+ms(t.Elapsed)+' · '+t.Reason+(t.Pending?'（未记录结束）':'')+' · '+timing(t)+evidence(t)));
+  const html = history.map(v=>'<div>'+esc(v)+'</div>').join('');
+  if ($('monitorHistory').innerHTML !== html) $('monitorHistory').innerHTML = html;
+}
+if ($('checkNetwork')) $('checkNetwork').onclick = async function(){
+  this.disabled=true;
+  try { const r=await api('monitor/check',{method:'POST'}); toast(r.started?'已开始测速':'请等待测速间隔结束'); }
+  catch(e){toast(e.message,'err');}
+  finally{loadOverview(true);}
+};
 async function loadOverview(quiet) {
   try {
     const d = await api('overview');
     overviewData = d;
+    renderMonitor(d);
     $('sTotal').textContent = d.total;
     $('sHealthy').textContent = d.healthy;
     // P2-1：已禁用号不参与总积分/到期聚合（paused 暂停选号仍计入，单号卡片照常显示余额）。

@@ -55,7 +55,7 @@ func TestPanelRouteInventory(t *testing.T) {
 		"GET /panel/api/reqlog", "POST /panel/api/travel_all",
 		"POST /panel/api/activity_all", "POST /panel/api/balance_all",
 		"POST /panel/api/keepalive_all", "POST /panel/api/usage/save",
-		"POST /panel/api/config",
+		"POST /panel/api/config", "POST /panel/api/monitor/check",
 		"POST /panel/api/system/restart", "POST /panel/api/system/shutdown",
 	}
 	seen := map[string]bool{}

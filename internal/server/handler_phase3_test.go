@@ -12,11 +12,8 @@ import (
 	"workbuddy2api/internal/session"
 )
 
-// TestHandlerPhase3SessionFollowsActiveChunk 端到端验证：
-// "已建立的会话也服从 Phase 3 的主刷分块与临期加权调度"
-// 当分块耗尽切换到新账号时，即使是老会话，也自动跟随新分块账号，
-// 且会话粘性绑定自动收敛更新到新账号。
-func TestHandlerPhase3SessionFollowsActiveChunk(t *testing.T) {
+// A completed scheduling chunk affects new sessions, not an eligible binding.
+func TestHandlerPhase3SessionSurvivesChunkHandover(t *testing.T) {
 	st := newBindStore()
 	p := pool.New("")
 	p.SetSchedulePolicy(pool.SchedulePolicy{
@@ -95,8 +92,6 @@ func TestHandlerPhase3SessionFollowsActiveChunk(t *testing.T) {
 	p.NoteUsage("a1", 20.0, 1000)
 
 	// 4. 核心验证：第三轮对话（同一会话 conv-phase3 继续发消息）
-	// 按照用户需求："已建立的会话也服从 Phase 3 的主刷分块与临期加权调度"
-	// a1 临期任务完成切号，第三轮必须服从分块切换到 a2，而不是被死锁在 a1 上！
 	req3 := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"turn 3"}],"metadata":{"conversation_id":"conv-phase3"}}`))
 	rec3 := httptest.NewRecorder()
@@ -106,14 +101,19 @@ func TestHandlerPhase3SessionFollowsActiveChunk(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(hitUIDs) != 3 || hitUIDs[2] != "a2" {
-		t.Fatalf("turn 3 should follow active chunk to a2, got %v", hitUIDs)
+	if len(hitUIDs) != 3 || hitUIDs[2] != "a1" {
+		t.Fatalf("turn 3 should keep a1, got %v", hitUIDs)
 	}
 	mu.Unlock()
 
-	// 检查会话粘性绑定自动更新收敛到 a2
-	if uid, ok := st.lastUID("conv-phase3"); !ok || uid != "a2" {
-		t.Fatalf("session binding should converge to a2, got %s ok=%v", uid, ok)
+	if uid, ok := st.lastUID("conv-phase3"); !ok || uid != "a1" {
+		t.Fatalf("session binding should stay on a1, got %s ok=%v", uid, ok)
+	}
+	req4 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"new"}],"conversation_id":"new-session"}`))
+	rec4 := httptest.NewRecorder()
+	h.ServeHTTP(rec4, req4)
+	if rec4.Code != 200 || len(hitUIDs) != 4 || hitUIDs[3] != "a2" {
+		t.Fatalf("a new conversation should follow the new chunk, got %v status=%d", hitUIDs, rec4.Code)
 	}
 }
 

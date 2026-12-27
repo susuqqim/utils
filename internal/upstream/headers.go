@@ -225,16 +225,8 @@ func (c *Client) billingUA() string {
 // 为什么不放进 CommonHeaders：鉴权/刷新类头（refresh / FetchModels）给设备 token
 // 无意义且可能被上游风控误判为异常客户端；只在 chat/billing 业务请求注入。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {
-	if a != nil && a.DeviceToken != "" {
-		return a.DeviceToken
-	}
-	if c != nil && c.DeviceToken != "" {
-		return c.DeviceToken
-	}
-	if c != nil && c.DeviceTokenFile != "" {
-		return readDeviceTokenFile(c.DeviceTokenFile)
-	}
-	return ""
+	value, _ := c.deviceValue(a, false)
+	return value
 }
 
 // injectDeviceToken 在 req 注入 X-Device-Token 头（仅当取到非空 token）。

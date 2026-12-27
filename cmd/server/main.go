@@ -28,6 +28,7 @@ import (
 	"workbuddy2api/internal/autostart"
 	"workbuddy2api/internal/livecfg"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/monitor"
 	"workbuddy2api/internal/panel"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/redisstore"
@@ -270,6 +271,11 @@ func main() {
 	}
 
 	up := upstream.New()
+	healthMonitor := monitor.New(stateSibling(cfg.StateFile, "monitor.json"), tray.Notify)
+	up.SaveRefresh = p.SaveRefresh
+	up.CurrentLogin = p.CurrentLogin
+	up.OnAuthEvent = healthMonitor.AuthEvent
+	up.ResourceScanPause = cfg.RestrictionPauseD
 	// 积分保底的目录倍率兜底：pool 不依赖 upstream 包，用闭包注入（每次调用读实时快照）。
 	p.SetModelRateOf(func(realm, model string) string { return up.ModelRate(realm, model) })
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
@@ -539,7 +545,9 @@ func main() {
 	if cfg.Upstream.ProxyURL != "" {
 		loginTransport = up.HTTP.Transport
 	}
+
 	pn := panel.New(panel.Config{
+		Monitor:        healthMonitor,
 		Pool:           p,
 		Usage:          rec,
 		Upstream:       up,
@@ -662,18 +670,20 @@ func main() {
 	server.SetChatLogOutput(io.MultiWriter(pn.Logs(), ignoreWriteErr(os.Stdout)))
 
 	h := server.NewHandler(server.Config{
-		Pool:         p,
-		Upstream:     up,
-		HiddenModels: cfg.HiddenModels,
-		APIKey:       cfg.APIKey,
-		Session:      sessRouter,
-		StickyCount:  sessCount,
-		RedisMode:    redisMode,
-		SoftCooldown: cfg.SoftRateDur,
-		Panel:        pn,
-		Live:         live,
-		Usage:        rec,
-		PromptMode:   cfg.Prompt.Mode,
+		DistinguishUpstreamAuth: true,
+		Monitor:                 healthMonitor,
+		Pool:                    p,
+		Upstream:                up,
+		HiddenModels:            cfg.HiddenModels,
+		APIKey:                  cfg.APIKey,
+		Session:                 sessRouter,
+		StickyCount:             sessCount,
+		RedisMode:               redisMode,
+		SoftCooldown:            cfg.SoftRateDur,
+		Panel:                   pn,
+		Live:                    live,
+		Usage:                   rec,
+		PromptMode:              cfg.Prompt.Mode,
 		// 【P1-7】上游风控限制防连坐
 		RestrictedRotateMax:   cfg.Pool.RestrictedRotateMax,
 		RevokedRotateMax:      cfg.Pool.RevokedRotateMax,
@@ -688,6 +698,7 @@ func main() {
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go gosafe.Do("health monitor", func() { healthMonitor.Run(ctx, p) })
 	defer stop()
 	serverStop = stop
 	go gosafe.Do("scheduler run", func() { sch.Run(ctx) })
@@ -700,7 +711,7 @@ func main() {
 	// 资产画像同步（启动后一次 + 每小时一次）受 schedule.resource_sync_enabled 控制：
 	// 它是唯一此前**无法关闭**的定期上游调用，测试/离线实例需要零上游消耗时必须能关（第十轮审计 F1）。
 	if cfg.Schedule.ResourceSyncEnabled {
-		go gosafe.Do("resource sync", func() { syncAllResources(ctx, p, up, cfg.AuthDir) })
+		go gosafe.Do("resource sync", func() { syncAllResources(ctx, p, up) })
 	} else {
 		log.Printf("resource sync: 已按配置关闭（schedule.resource_sync_enabled=false，不会打上游）")
 	}
@@ -1187,8 +1198,21 @@ func mergedJSON(m map[string]any) []byte {
 	return b
 }
 
+// 使用池内当前凭据。启动及每小时同步都必须尊重禁用状态。
+func resourceSyncAuth(p *pool.Pool, uid string) *auth.Auth {
+	st, ok := p.Status(uid)
+	if !ok || st.Disabled {
+		return nil
+	}
+	a := p.AuthByUID(uid)
+	if a == nil || a.AccessTokenValue() == "" {
+		return nil
+	}
+	return a
+}
+
 // syncAllResources 资产数据感知：异步从上游获取各账号的实时余额与最早到期时间。
-func syncAllResources(ctx context.Context, p *pool.Pool, up *upstream.Client, authDir string) {
+func syncAllResources(ctx context.Context, p *pool.Pool, up *upstream.Client) {
 	select {
 	case <-ctx.Done():
 		return
@@ -1196,23 +1220,40 @@ func syncAllResources(ctx context.Context, p *pool.Pool, up *upstream.Client, au
 	}
 
 	doSync := func() {
-		auths, err := auth.LoadDir(authDir)
-		if err != nil || len(auths) == 0 {
+		if !up.BeginResourceScan() {
 			return
 		}
-		log.Printf("[pool] 正在执行资产数据感知同步 (账号数=%d)...", len(auths))
-		for _, a := range auths {
+		defer up.EndResourceScan()
+		accounts := p.List()
+		if len(accounts) == 0 {
+			return
+		}
+		log.Printf("[pool] 正在执行资产数据感知同步 (账号数=%d)...", len(accounts))
+		for _, account := range accounts {
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			if a.AccessToken == "" {
+			a := resourceSyncAuth(p, account.UID)
+			if a == nil {
 				continue
 			}
+			sentToken := a.AccessTokenValue()
 			detail, err := up.ResourceDetail(a)
+			if upstream.RequiresLogin(err) {
+				if p.DisableCurrentSession(a, sentToken) {
+					up.PauseResourceScans(a.UID, "资产同步")
+					log.Printf("WARN: [resource] uid=%s session_revoked，已停止资产同步，请重新登录", logfmt.UID8(a.UID))
+					break
+				}
+				continue
+			}
 			if err != nil {
 				log.Printf("WARN: [pool] 账号 %s 资产同步失败: %v", logfmt.UID8(a.UID), err)
+				continue
+			}
+			if !p.CurrentLogin(a) || sentToken != a.AccessTokenValue() {
 				continue
 			}
 			var pkgs []pool.PackageItem

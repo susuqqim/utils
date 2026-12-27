@@ -35,7 +35,8 @@ type Auth struct {
 	inputVals map[string]bool
 
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
-	mu sync.Mutex
+	mu       sync.Mutex
+	activity RefreshActivity // in memory only, scoped to this login
 
 	AccessToken  string
 	RefreshToken string

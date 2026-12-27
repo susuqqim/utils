@@ -25,6 +25,7 @@ import (
 	"workbuddy2api/internal/httpauth"
 	"workbuddy2api/internal/livecfg"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/monitor"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/prompt"
 	"workbuddy2api/internal/session"
@@ -34,10 +35,12 @@ import (
 
 // Config handler 依赖。
 type Config struct {
-	Pool      *pool.Pool
-	Upstream  *upstream.Client
-	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
-	MaxRotate int    // 单请求最多换号次数，默认 3
+	DistinguishUpstreamAuth bool
+	Monitor                 *monitor.Monitor
+	Pool                    *pool.Pool
+	Upstream                *upstream.Client
+	APIKey                  string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
+	MaxRotate               int    // 单请求最多换号次数，默认 3
 	// 【P1-7】RestrictedRotateMax 收到 11140（账号画像风控）后还允许跨号重试的次数。
 	// 0（默认）= 收到即停手：同一请求继续换号会被上游视为同源批量试探，
 	// 实测 6 分钟内把 3 个账号逐个连坐限制。
@@ -134,6 +137,7 @@ type Handler struct {
 	restrictMu       sync.Mutex
 	restrictHits     map[string][]time.Time
 	realmPausedUntil map[string]time.Time
+	stoppedTurns     map[[32]byte]stoppedTurn
 }
 
 // NewHandler 构建 handler。
@@ -767,8 +771,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyKey = session.ConversationFingerprint(body)
 	}
 
+	// Scope the fallback turn to the conversation. Independent agents can
+	// append exactly the same timestamp/reminder at exactly the same index.
+	turnKey := session.ScopedTurnKey(stickyKey, body)
+	replayKey := retryTurnKey(realm, stickyKey, turnKey, body)
+	if blocked := h.rejectStoppedTurn(w, replayKey); blocked != 0 {
+		st.status = blocked
+		return
+	}
 	stickyUID := ""
-	if h.cfg.Session != nil && stickyKey != "" {
+	chunkSticky := h.cfg.Session != nil && stickyKey != "" && h.cfg.Pool.SchedulePolicy().ChunkQuotaCredits > 0
+	if chunkSticky {
+		// New conversations start on the scheduler's active chunk. Only an
+		// existing live binding can take precedence over the next chunk.
+		stickyUID, _ = h.cfg.Session.Bound(stickyKey)
+	} else if h.cfg.Session != nil && stickyKey != "" {
 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
 		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
 		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
@@ -778,13 +795,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if uid, ok := h.cfg.Session.ResolveForModel(stickyKey, peek.Model); ok {
 			stickyUID = uid
 		}
-	}
-
-	// 轮级兜底聚合键：无显式会话键客户端（OpenAI 兼容协议）按 body 里最后一条 user 消息
-	// 派生轮级键（同轮内所有上游调用同键）。必须在下方 prompt.Rewrite / rewriteModel 之前取。
-	turnKey := ""
-	if sessKey == "" && headerKey == "" {
-		turnKey = session.TurnKey(body)
 	}
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
@@ -804,7 +814,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
 	unbindSticky := func() {
 		if stickyUID != "" {
-			h.cfg.Session.Unbind(stickyKey)
+			h.cfg.Session.UnbindIfOwner(stickyKey, stickyUID)
 			stickyUID = ""
 		}
 	}
@@ -942,15 +952,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话吊销防连杀：记录本请求内已因 Session has been revoked 轮转的次数。
 	revokedRotates := 0
 
+	sessionBusy := func() {
+		st.status = http.StatusServiceUnavailable
+		writeOpenAIError(w, st.status, "session_busy", "当前会话的账号正在处理其他请求，请稍后重试。")
+	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 选号：Phase 3 主刷分块与临期加权调度（已建立会话也服从主刷分块与临期加权）。
-		// 若启用了分块调度（ChunkQuotaCredits > 0），由 Pool 主导分块与切号；
-		// 当未启用分块调度（ChunkQuotaCredits <= 0）时，遵从会话粘性号优先。
+		// Manual pin > eligible existing binding > new conversation scheduler.
 		var acct *auth.Auth
-		if h.cfg.Pool.PinnedUIDForRealm(realm) == "" && h.cfg.Pool.SchedulePolicy().ChunkQuotaCredits <= 0 && stickyUID != "" {
-			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
-			if acct == nil || (realm != "" && acct.Realm() != realm) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+		pinned := h.cfg.Pool.PinnedUIDForRealm(realm)
+		if pinned == "" && stickyUID != "" {
+			var full bool
+			acct, full = h.cfg.Pool.PickBound(stickyUID, bareModel, realm)
+			if full && chunkSticky {
+				sessionBusy()
+				return
+			}
+			if acct == nil {
 				unbindSticky()
 			}
 		}
@@ -982,6 +999,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
 		if !h.cfg.Pool.Acquire(acct.UID) {
+			if chunkSticky && acct.UID == stickyUID {
+				sessionBusy()
+				return
+			}
 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
 			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
 			if stickyUID != "" && acct.UID == stickyUID {
@@ -990,23 +1011,39 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 		heldUID = acct.UID
+		if chunkSticky && pinned == "" {
+			if !h.cfg.Session.Claim(stickyKey, acct.UID) {
+				sessionBusy()
+				return
+			}
+			stickyUID = acct.UID
+		}
 
 		// token 临近过期 → 先 refresh（失败冷却换号）。
 		// 使用 RefreshTokenIfNeeded：单飞锁内二次确认到期并原子落盘（BackfillRealm +
 		// SaveAtomic），消除并发请求重复轮换 refreshToken 与丢写盘的风险。
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+			priorToken := acct.AccessTokenValue()
 			if rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); rerr != nil {
 				lastErr = rerr
-				if upstream.IsSessionRevoked(rerr) {
-					h.cfg.Pool.Disable(acct.UID, "session revoked (re-login required)")
-					h.noteRevocation(acct)
+				revoked := upstream.IsSessionRevoked(rerr)
+				if revoked && h.stopRevokedLogin(acct, priorToken, replayKey) {
+					log.Printf("WARN: [pool] pre-refresh uid=%s: session_revoked，已停用，需重新登录", logfmt.UID8(acct.UID))
+				}
+				if (!revoked && !h.cfg.Pool.CurrentLogin(acct)) || acct.AccessTokenValue() != priorToken || h.cfg.Pool.AuthByUID(acct.UID) != acct {
 					fail(acct.UID)
-					log.Printf("WARN: [pool] pre-refresh uid=%s: upstream session revoked → 立即禁用（需重新登录）: %v",
-						logfmt.UID8(acct.UID), rerr)
+					st.status = http.StatusFailedDependency
+					w.Header().Set("X-Should-Retry", "false")
+					writeOpenAIError(w, st.status, "stale_upstream_session", "刷新期间上游账号状态已变化，旧请求已停止。")
+					return
+				}
+				if revoked {
+					fail(acct.UID)
 					if revokedRotates >= h.cfg.RevokedRotateMax {
-						st.status = http.StatusUnauthorized
-						writeOpenAIError(w, http.StatusUnauthorized, "session_revoked",
-							"上游已吊销该账号会话（Session has been revoked），已禁用该账号并停止跨账号重试以防连杀；请检查出口 IP/代理规则或重新登录后再试。")
+						st.status = h.revokedStatus()
+						w.Header().Set("X-Should-Retry", "false")
+						writeOpenAIError(w, st.status, "session_revoked",
+							"WorkBuddy 已撤销登录会话（Session has been revoked）。已停用该账号，请检查账号安全状态并重新登录。无需更换本地 API 密钥。")
 						return
 					}
 					revokedRotates++
@@ -1024,10 +1061,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						log.Printf("INFO: [server] chat uid=%s: refresh token 已失效但 access token 仍有效，用现有 token 继续",
 							logfmt.UID8(acct.UID))
 					} else {
-						h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+						h.cfg.Pool.DisableLoginIfCurrent(acct, priorToken, "refresh session dead")
 						fail(acct.UID)
 						continue
 					}
+				} else if acct.RefreshTokenValue() != "" && transientRefreshError(rerr) {
+					h.pauseRefresh(acct, replayKey)
+					st.status = http.StatusServiceUnavailable
+					writeRefreshUnavailable(w, refreshBackoff)
+					return
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
 					fail(acct.UID)
@@ -1066,7 +1108,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		canReplyAfterTools := false
 		chatMeta.CanCommaPauseOut = &canCommaPause
 		chatMeta.CanReplyAfterToolsOut = &canReplyAfterTools
-		rc, status, respBody, challenge, terr := h.cfg.Upstream.ChatStreamContextEx(r.Context(), acct, body, clientIP, chatMeta)
+		if revokedRotates == 0 {
+			if blocked := h.rejectStoppedTurn(w, replayKey); blocked != 0 {
+				st.status = blocked
+				return
+			}
+		}
+		if !h.cfg.Pool.CurrentLogin(acct) {
+			st.status = http.StatusFailedDependency
+			w.Header().Set("X-Should-Retry", "false")
+			writeOpenAIError(w, st.status, "stale_upstream_session", "账号状态已变化，本次请求已停止。")
+			return
+		}
+		sentToken := acct.AccessTokenValue()
+		traceCtx, trace := h.cfg.Monitor.Begin(r.Context(), bareModel, acct.UID)
+		rc, status, respBody, challenge, terr := h.cfg.Upstream.ChatStreamContextEx(traceCtx, acct, body, clientIP, chatMeta)
+		rc = trace.Response(rc, status)
 		// 只有**真的打到上游**才记录"实际出站"：池空/全冷却时请求根本没发出去，
 		// 记上模型名会把"这个模型到底发出去没有"的排查带偏（审计 B1）。
 		if terr == nil && status > 0 {
@@ -1202,7 +1259,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// （此前会落到 503 no_healthy_account + lastErr 泄露 11128 与账号语义）。
 				// 不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError），但 content_blocked
 				// 是本请求的终态——换任何账号都会撞同一审核，轮转纯属浪费时间。
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
 				fail(acct.UID)
 				msg := upstream.ContentBlockedClientMessage(string(respBody))
 				writeOpenAIError(w, http.StatusBadRequest, "content_blocked", msg)
@@ -1217,7 +1274,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// （code/msg/requestId 原样，含真实 token 数与上限值——上游原文是最有价值
 			// 的错误信息，客户端必须看到，禁止固定词覆盖）。
 			if kind == upstream.ErrPromptTooLong {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
 				fail(acct.UID)
 				writeOpenAIError(w, http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)))
 				st.status = http.StatusBadRequest
@@ -1226,7 +1283,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 图片格式/数据无效：立即透传上游原文回客户端，不罚号不轮转。
 			// 同一 body 换账号仍是同样的解析结果，轮转只会放大无效请求。
 			if kind == upstream.ErrImageInvalid {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1258,7 +1315,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// clampGPTMinMaxTokens），换号可能成功 ⇒ 必须保留轮转，并在末端以 sawBadParams
 			// 归 400。审查 A 的 P1-2 正是这一点。
 			if kind == upstream.ErrBadParams && upstream.IsRequestParseFailure(string(respBody)) {
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel)
 				fail(acct.UID)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1286,14 +1343,37 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 末端按 sawBadParams 归 400（恢复 fast-fail 之前的终态语义）。
 				sawBadParams = true
 			}
-			sessionRevoked := h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, challenge)
+			if (kind == upstream.ErrAuthInvalid || kind == upstream.ErrSessionDead) &&
+				upstream.RequiresLogin(&upstream.Error{Kind: kind, Msg: string(respBody), Challenge: challenge}) {
+				if h.stopRevokedLogin(acct, sentToken, replayKey) {
+					log.Printf("WARN: [chat] uid=%s session_revoked，已停止刷新，请重新登录", logfmt.UID8(acct.UID))
+				}
+				fail(acct.UID)
+				st.status = h.revokedStatus()
+				w.Header().Set("X-Should-Retry", "false")
+				writeOpenAIError(w, st.status, "session_revoked",
+					"WorkBuddy 已撤销本次请求使用的会话。请检查账号登录状态，无需更换本地 API 密钥。")
+				return
+			}
+			outcome := h.applyAttemptPolicy(acct, sentToken, replayKey, kind, string(respBody), bareModel, challenge)
+			switch outcome {
+			case loginReplaced:
+				st.status = http.StatusFailedDependency
+				w.Header().Set("X-Should-Retry", "false")
+				writeOpenAIError(w, st.status, "stale_upstream_session", "该请求使用的上游登录凭据已经更换，新登录未被停用。")
+				return
+			case refreshUnavailable:
+				st.status = http.StatusServiceUnavailable
+				writeRefreshUnavailable(w, refreshBackoff)
+				return
+			}
 			fail(acct.UID)
-			if sessionRevoked {
-				h.noteRevocation(acct)
+			if outcome == loginRevoked {
 				if revokedRotates >= h.cfg.RevokedRotateMax {
-					st.status = http.StatusUnauthorized
-					writeOpenAIError(w, http.StatusUnauthorized, "session_revoked",
-						"上游已吊销该账号会话（Session has been revoked），已禁用该账号并停止跨账号重试以防连杀；请检查出口 IP/代理规则或重新登录后再试。")
+					st.status = h.revokedStatus()
+					w.Header().Set("X-Should-Retry", "false")
+					writeOpenAIError(w, st.status, "session_revoked",
+						"WorkBuddy 已撤销登录会话（Session has been revoked）。已停用该账号，请检查账号安全状态并重新登录。无需更换本地 API 密钥。")
 					return
 				}
 				revokedRotates++
@@ -1399,13 +1479,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind := upstream.FrameKind(errFrame)
 				// 11134（供应商过载）不罚号、不冷却、不写负缓存：
 				// 帧里的文案常带 "rate limiting"，会被归成软限流而挂 600s 冷却（审计 R3-7）。
-				if upstream.IsProviderOverload(errFrame) {
+				if frameRequiresLogin(errFrame) {
+					h.stopRevokedLogin(acct, sentToken, replayKey)
+				} else if upstream.IsProviderOverload(errFrame) {
 					log.Printf("WARN: [server] stream uid=%s model=%s: 11134 供应商过载（不罚号、不冷却）payload=%s",
 						logfmt.UID8(acct.UID), bareModel, logfmt.Truncate(errFrame, 200))
-				} else if !errors.Is(serr, upstream.ErrEmptyDSMLReply) {
-					if h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel) {
-						h.noteRevocation(acct)
-					}
+				} else if !errors.Is(serr, upstream.ErrEmptyDSMLReply) && h.cfg.Pool.CurrentLogin(acct) && acct.AccessTokenValue() == sentToken {
+					h.applyAttemptPolicy(acct, sentToken, replayKey, kind, errFrame, bareModel, "")
 				}
 				st.status = http.StatusServiceUnavailable
 				log.Printf("WARN: [server] stream uid=%s model=%s: upstream error frame kind=%s payload=%s",
@@ -1453,7 +1533,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if extraTap != nil {
 					extraTap.Commit()
 				}
-				h.noteUpstreamSuccess(acct.UID, stickyKey)
+				h.noteUpstreamSuccess(acct, stickyKey)
 			case clientCanceled:
 				// 499：不奖也不罚，但**必须清连续软限流计数**——否则 softStreak 只增不减，
 				// 下一次真实 6004 的指数退避会被陈旧计数放大（审查 A/B 实证的回归）。
@@ -1497,15 +1577,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if h.cfg.Upstream != nil && stickyKey != "" {
 			extraTap = h.cfg.Upstream.NewExtraFieldsTap(acct, bareModel, stickyKey)
 		}
-		var resp map[string]any
-		var err error
+		var errorFrame string
+		opts := []upstream.StreamOption{upstream.WithErrorFrameObserver(func(payload string) { errorFrame = payload })}
 		if extraTap != nil {
-			resp, err = upstream.AggregateContextOpt(r.Context(), rc, upstream.WithChunkObserver(extraTap.FeedChunk))
-		} else {
-			resp, err = upstream.AggregateContext(r.Context(), rc)
+			opts = append(opts, upstream.WithChunkObserver(extraTap.FeedChunk))
 		}
+		resp, err := upstream.AggregateContextOpt(r.Context(), rc, opts...)
 		rc.Close()
 		if err != nil {
+			if errorFrame != "" && frameRequiresLogin(errorFrame) {
+				h.stopRevokedLogin(acct, sentToken, replayKey)
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, attemptStarted, false, false, 0)
+				fail(acct.UID)
+				st.status = h.revokedStatus()
+				w.Header().Set("X-Should-Retry", "false")
+				writeOpenAIError(w, st.status, "session_revoked", "WorkBuddy 已撤销本次请求使用的会话，请重新登录。")
+				return
+			}
 			if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, attemptStarted, false, true, 0)
 				st.status = 499
@@ -1573,7 +1661,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 到这里才算"本轮真的成功"：聚合已完成，客户端将拿到完整响应。成功记账与会话
 		// 绑定**必须晚于聚合**——否则聚合失败（回 502、客户端拿不到任何输出）时账号仍被
 		// 记成功、会话还被钉在这个没产出内容的号上（污染成功率权重与粘性路由）。
-		h.noteUpstreamSuccess(acct.UID, stickyKey)
+		h.noteUpstreamSuccess(acct, stickyKey)
 		delta := usageDeltaFromResponse(resp)
 		st.status = http.StatusOK
 		st.toks = completionTokens(resp)
@@ -2008,10 +2096,18 @@ func streamOutcomeStatus(serr, ctxErr error) int {
 //   - 粘性跟随最终成功号：把会话重绑到实际成功的账号，多轮对话下一跳不再随机抽。
 //
 // 时点很关键：流式在首帧透传时成立；非流式必须等聚合成功（见 chatCompletions 调用点）。
-func (h *Handler) noteUpstreamSuccess(uid, stickyKey string) {
+func (h *Handler) noteUpstreamSuccess(acct *auth.Auth, stickyKey string) {
+	if !h.cfg.Pool.CurrentLogin(acct) {
+		return
+	}
+	uid := acct.UID
 	h.cfg.Pool.NoteSuccess(uid)
 	if stickyKey != "" && h.cfg.Session != nil {
-		h.cfg.Session.Bind(stickyKey, uid)
+		if h.cfg.Pool.PinnedUIDForRealm(acct.Realm()) == uid {
+			h.cfg.Session.Bind(stickyKey, uid)
+		} else {
+			h.cfg.Session.Claim(stickyKey, uid)
+		}
 	}
 }
 
@@ -2025,7 +2121,6 @@ func (h *Handler) noteUpstreamSuccess(uid, stickyKey string) {
 //     若上游 body 为模型级 6004 且带重置时间 → CooldownSoftForModel（until=重置墙钟，
 //     封顶 soft_rate_max，记录触发模型供切模型豁免）。
 //   - ErrNotFound → Cooldown(CoolSoft, notFoundCooldown 固定 60s)：短冷却防雪崩，不随 soft_rate 退避。
-//   - ErrSessionDead → Disable：session 死亡，永久禁用（需人工重登）。
 //   - ErrContentBlocked → 不罚账号（无冷却/熔断/NoteError）；passthrough 首遇触发
 //     降级重试，最终仍拦则回 400 content_blocked（防火墙文案，不含账号/错误码）。
 //   - ErrBadParams → 不罚账号（无冷却/熔断/NoteError，同 ErrContentBlocked 待遇），但仍轮转。
@@ -2035,30 +2130,24 @@ func (h *Handler) noteUpstreamSuccess(uid, stickyKey string) {
 //
 // body 仅在 ErrSoftRate 分支用于识别上游 6004 模型级限流并解析重置时间；model 为请求
 // 携带的模型名（触发 6004 时记录以便后续切模型豁免）。
-// challenge 为可选的 401 WWW-Authenticate 挑战头（变参以保持对既有 4 参单测调用的兼容），
-// 用于 ErrAuthInvalid Refresh 失败时识别已吊销会话（revoked）。
 //
 // 恢复出口：CoolSoft/CoolHard 各自到期自动恢复；熔断按其指数退避截止到期；
 // 成功（NoteSuccess）清 fails/熔断；签到解冻（ReenableIfCredits→reviveCoolingLocked）只清冷却，不动熔断。
-func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string, challenge ...string) (sessionRevoked bool) {
-	chal := ""
-	if len(challenge) > 0 {
-		chal = challenge[0]
-	}
+func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, model string) {
 	switch kind {
 	case upstream.ErrModelBlocked:
 		// 11134 是供应商过载：不得写 (账号,模型) 负缓存。
 		// 否则 SSE error 帧形态下第二次同模型请求会被本地判成
 		// model_unavailable(400) 不可重试，与 HTTP 路径的"可重试"语义相反。
 		if upstream.IsProviderOverload(body) {
-			return false
+			return
 		}
 		// 只跳过**路由/容量类**文案（"no available channel" 这类可能自愈的；审查 D 的 P2-9），
 		// 其余一律落负缓存 —— 222 注意**不能**反过来只认 body 里含 "11102"：ErrModelBlocked
 		// 还有 404+文案、4xx+文案族两条生产者，排除它们会让账号不被 modelCooled ⇒ 每次请求
 		// 继续烧号，且 >MaxRotate 的池对这些模型永久 503（审查 E 的 P1-2）。
 		if upstream.IsTransientModelBlock(body) {
-			return false
+			return
 		}
 		// 11102「该后端无此模型」：写 (账号, 模型) 负缓存（6h 起指数退避、封顶 24h）。
 		// 作用：后续同模型请求不再反复烧该号；ModelBlocked 因此能给出"换模型才有用"的 400
@@ -2084,7 +2173,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 				resetAt = time.Now().Add(h.softCooldown())
 			}
 			h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "14024 model pool limit")
-			return false
+			return
 		}
 		// 模型级 6004 且带「将在 … 重置」时间（issue #31）：冷却到上游明说的重置墙钟
 		// （封顶 soft_rate_max），记录触发模型 → 该账号对**其他模型**请求可豁免冷却。
@@ -2093,7 +2182,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		if modelRateLimited {
 			if resetAt, ok := upstream.ParseSoftRateReset(body); ok {
 				h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "6004 model rate limit")
-				return false
+				return
 			}
 		}
 		// 其余 soft_rate：软冷却基数来自 soft_rate（默认 600s）；同一账号连续触发时
@@ -2103,56 +2192,10 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			// 6004 但无重置时间：只挂审计台账供账号页展示，不改变选号行为。
 			h.cfg.Pool.RecordModelRateLimitAudit(uid, model, "6004 model rate limit (reset unknown)")
 		}
-	case upstream.ErrAuthInvalid:
-		// 401 + WWW-Authenticate: invalid_token —— 网关点名凭证失效。
-		// 先刷新一次再判死：hub #795 的教训是"首次 401 就停用"会把可自愈的号误杀。
-		// 走 RefreshAfter401（带单飞 + 30s 负缓存）：同一账号被多路并发请求同时打到 401 时，
-		// 只真撞一次 /token/refresh，不会把 RT 轮换出一道竞态。
-		if a := h.cfg.Pool.AuthByUID(uid); a != nil {
-			rerr := h.cfg.Upstream.RefreshAfter401(a)
-			if rerr == nil {
-				log.Printf("[pool] 401 invalid_token uid=%s → refresh 成功，账号留在池内", logfmt.UID8(uid))
-				return false
-			}
-			// 已吊销会话：上游对 refreshToken 一次性轮换，旧 RT 重放会明确返回
-			// revoked/invalid_grant 并作废整条令牌链。刷新失败时一旦识别到 revoked 特征
-			// （rerr 挑战头/正文，或响应 challenge/body 含 revoked），立即禁用要求重登，
-			// 不再累计 3 次 NoteSessionDead 拖到阈值才禁用。
-			revoked := upstream.IsSessionRevoked(rerr) ||
-				upstream.IsSessionRevoked(&upstream.Error{Msg: body, Challenge: chal}) ||
-				strings.Contains(strings.ToLower(body), "revoked") ||
-				strings.Contains(strings.ToLower(chal), "revoked")
-			if revoked {
-				h.cfg.Pool.Disable(uid, "session revoked (re-login required)")
-				log.Printf("WARN: [pool] 401 uid=%s: upstream session revoked (challenge=%q) → 立即禁用（需重新登录）: %v",
-					logfmt.UID8(uid), logfmt.Truncate(chal, 120), rerr)
-				return true
-			}
-			var rue *upstream.Error
-			if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
-				// 聊天侧**实证** 401，且 RT 也换不出新 AT ⇒ 会话真的死了。
-				// 这里必须累计 SessionDeadFails（而不是只依赖保活看 AT 是否过期）：
-				// 只有计数 > 0 才能让后续保活/余额不再用"AT 未过期"谎报可用。
-				if h.cfg.Pool.NoteSessionDead(uid) {
-					log.Printf("WARN: [pool] 401 uid=%s: 连续 %d 次 session dead — 禁用", logfmt.UID8(uid), pool.SessionDeadThreshold())
-				}
-				return false
-			}
-		}
-		h.cfg.Pool.Disable(uid, "401 invalid_token (refresh failed)")
 	case upstream.ErrGatewayAuth:
 		// 401 + HTML 网关页但没挑战头：代理/边缘把请求挡在业务之前，与账号健康无关。
 		// 只做 30s 软冷却（别在同一请求里反复撞同一个边缘节点），不喂熔断、不停用。
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, 30*time.Second, "gateway 401 page")
-	case upstream.ErrSessionDead:
-		revoked := upstream.IsSessionRevoked(&upstream.Error{Msg: body, Challenge: chal}) ||
-			strings.Contains(strings.ToLower(body), "revoked") ||
-			strings.Contains(strings.ToLower(chal), "revoked")
-		if revoked {
-			h.cfg.Pool.Disable(uid, "session revoked (re-login required)")
-			return true
-		}
-		h.cfg.Pool.Disable(uid, "12153 session dead")
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
@@ -2161,7 +2204,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 11128 通道校验失败（上游认为请求不是官方客户端发出）：账号本身健康，
 		// 不冷却、不熔断、不计错，交给轮转继续；全局性通道问题由上层最终返回。
 		log.Printf("[pool] channel refused (11128) uid=%s：请求未通过通道校验，账号不罚", logfmt.UID8(uid))
-		return false
+		return
 	case upstream.ErrAccountFault:
 		// 账号级授权/配额故障按 msg 分野（口径与 Classify 的 accountFaultMarkers 一致）：
 		//   - "request illegal"（code 11140）→ 账号级**授权封禁**：软冷却到期也不会自动
@@ -2183,7 +2226,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			// 仍保留 restriction_ttl>0 的限时模式，供个别环境回退。
 			h.cfg.Pool.Restrict(uid, h.cfg.RestrictionTTL,
 				"upstream 11140: account restricted (unusual activity); appeal in WorkBuddy then click revive in panel")
-			return false
+			return
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")
 	case upstream.ErrServer:
@@ -2206,7 +2249,6 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	default:
 		// 其余（ErrClient/ErrNone）：只换号不罚（防雪崩），不喂熔断。
 	}
-	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -2245,6 +2287,14 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 	return !clientGone && errors.Is(err, context.Canceled)
 }
 
+// An upstream login failure cannot be fixed by changing the local API key.
+// Keep the original error code, and do not encourage automatic retries.
+func (h *Handler) revokedStatus() int {
+	if h.cfg.DistinguishUpstreamAuth {
+		return http.StatusFailedDependency
+	}
+	return http.StatusUnauthorized
+}
 func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 	typ := "api_error"
 	switch status {
@@ -2252,6 +2302,8 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 		typ = "invalid_request_error"
 	case http.StatusUnauthorized:
 		typ = "authentication_error"
+	case http.StatusFailedDependency:
+		typ = "upstream_authentication_error"
 	case http.StatusTooManyRequests:
 		typ = "rate_limit_error"
 	}
@@ -2263,7 +2315,7 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 	// 把"暂时不可用"放大成持续上游压力（也正是风控最敏感的那种密集调用）。
 	// 5 秒是本项目软冷却基数（600s）与单轮上游耗时之间的折中：既能明显降低重试频次，
 	// 又不会让客户端等太久。
-	if status == http.StatusServiceUnavailable {
+	if status == http.StatusServiceUnavailable && w.Header().Get("Retry-After") == "" {
 		w.Header().Set("Retry-After", "5")
 	}
 	writeJSON(w, status, map[string]any{
