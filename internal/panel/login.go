@@ -371,6 +371,9 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
+	if p.cfg.Upstream != nil {
+		p.cfg.Upstream.ClearResourceScanPause()
+	}
 	// 可用账号集变了：立即失效积分构成缓存，避免 5 分钟 TTL 内页面仍显示旧集合。
 	p.invalidatePackagesCache()
 

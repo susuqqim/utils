@@ -70,3 +70,32 @@ func TestLateBalanceRevocationDoesNotPauseFreshLogin(t *testing.T) {
 		t.Fatal("fresh login was disabled")
 	}
 }
+
+func TestManualBalanceRefreshAndClearPause(t *testing.T) {
+	p := pool.New("")
+	p.Add(p0Account("okA", p0FarExpiry))
+	stub := newP0Stub()
+	stub.on("/get-user-resource", func(_ int32, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"remain":500,"total":1000}}`))
+	})
+	srv := stub.server()
+	defer srv.Close()
+	up := p0Client(srv)
+	s := New(Config{Pool: p, Upstream: up})
+
+	// Pause automatic scans after a revocation.
+	up.PauseResourceScans("badX", "会话心跳")
+	if s.RunBalanceRefreshNow() {
+		t.Fatal("background scan must stay paused")
+	}
+	// Explicit manual refresh from panel must still work on healthy accounts.
+	if !s.RunBalanceRefreshManual() || stub.count("/get-user-resource") != 1 {
+		t.Fatalf("manual refresh should succeed while background paused, calls=%d", stub.count("/get-user-resource"))
+	}
+	// Re-login clears the background pause.
+	up.ClearResourceScanPause()
+	if up.ResourceScanPaused() || !s.RunBalanceRefreshNow() || stub.count("/get-user-resource") != 2 {
+		t.Fatalf("clear pause should re-enable background scan, calls=%d", stub.count("/get-user-resource"))
+	}
+}

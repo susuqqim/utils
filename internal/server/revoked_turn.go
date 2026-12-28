@@ -28,15 +28,31 @@ func retryTurnKey(realm, conversation, turn string, body []byte) [32]byte {
 	return sha256.Sum256([]byte(realm + "\x00" + conversation + "\x00" + turn))
 }
 
+// disableRevokedLogin disables the exact login that received a revocation and
+// records at most one realm-wide revocation wave event for that login.
+func (h *Handler) disableRevokedLogin(a *auth.Auth, token string) bool {
+	first := h.cfg.Pool.DisableCurrentSession(a, token)
+	if first {
+		h.noteRevocation(a)
+	}
+	return first
+}
+
+// guardRevokedTurn records a short local retry guard for replayKey when the
+// login that failed is no longer active (either just disabled or already disabled
+// by a sibling concurrent request).
+func (h *Handler) guardRevokedTurn(a *auth.Auth, token string, key [32]byte) {
+	if h.cfg.Pool.AuthByUID(a.UID) == a && !h.cfg.Pool.CurrentLogin(a) && a.AccessTokenValue() == token {
+		h.rememberRevoked(key, a.UID)
+	}
+}
+
 // Each concurrent turn gets its own retry guard. Only the request that
 // actually disabled this login counts toward a realm-wide pause.
 func (h *Handler) stopRevokedLogin(a *auth.Auth, token string, key [32]byte) bool {
-	first := h.cfg.Pool.DisableCurrentSession(a, token)
+	first := h.disableRevokedLogin(a, token)
 	if first || (h.cfg.Pool.AuthByUID(a.UID) == a && !h.cfg.Pool.CurrentLogin(a) && a.AccessTokenValue() == token) {
 		h.rememberRevoked(key, a.UID)
-	}
-	if first {
-		h.noteRevocation(a)
 	}
 	return first
 }
@@ -61,10 +77,13 @@ func frameRequiresLogin(raw string) bool {
 	return upstream.RequiresLogin(&upstream.Error{Kind: upstream.ErrAuthInvalid, Msg: info.Message})
 }
 
-const refreshBackoff = 30 * time.Second
+const (
+	refreshBackoff      = 30 * time.Second
+	revokedTurnGuardTTL = 20 * time.Second
+)
 
 func (h *Handler) rememberRevoked(key [32]byte, uid string) {
-	h.blockTurn(key, stoppedTurn{uid: uid, until: time.Now().Add(90 * time.Second)})
+	h.blockTurn(key, stoppedTurn{uid: uid, until: time.Now().Add(revokedTurnGuardTTL)})
 }
 func (h *Handler) blockTurn(key [32]byte, stop stoppedTurn) {
 	now := time.Now()

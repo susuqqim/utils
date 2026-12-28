@@ -92,6 +92,9 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		}
 
 		p.cfg.Pool.Revive(uid)
+		if p.cfg.Upstream != nil {
+			p.cfg.Upstream.ClearResourceScanPause()
+		}
 
 		// 顺带签到/激活（幂等；失败仅记日志，不阻断导入）。
 		if realm == "global" {

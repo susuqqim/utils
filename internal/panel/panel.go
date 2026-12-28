@@ -902,8 +902,8 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	if !p.cfg.Scheduler.RunBalanceRefreshNow() {
-		writeErr(w, http.StatusServiceUnavailable, "批量同步正在执行或因会话撤销暂停，请查看账号池监控。")
+	if !p.cfg.Scheduler.RunBalanceRefreshManual() {
+		writeErr(w, http.StatusServiceUnavailable, "批量余额同步正在执行中或本轮检测到会话撤销，请稍后再试。")
 		return
 	}
 	log.Printf("panel: 手动全量余额刷新完成")

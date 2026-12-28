@@ -1036,11 +1036,29 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 // Stop the batch at the first confirmed revocation. A false return marks
 // an interrupted or suppressed scan, never a successful full synchronization.
 func (s *Scheduler) RunBalanceRefreshNow() bool {
+	return s.runBalanceRefresh(false)
+}
+
+// RunBalanceRefreshManual runs an explicit user-triggered balance refresh from
+// the panel. It still enforces single-flight mutex and stops on a new revocation,
+// but is not blocked for 15 minutes by an earlier background scan pause.
+func (s *Scheduler) RunBalanceRefreshManual() bool {
+	return s.runBalanceRefresh(true)
+}
+
+func (s *Scheduler) runBalanceRefresh(manual bool) bool {
 	up := s.cfg.Upstream
-	if !up.BeginResourceScan() {
-		return false
+	if manual {
+		if !up.BeginManualResourceScan() {
+			return false
+		}
+	} else {
+		if !up.BeginResourceScan() {
+			return false
+		}
 	}
 	defer up.EndResourceScan()
+	revokedInThisRun := false
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !s.includeDisabledInTasks() {
 			continue
@@ -1059,6 +1077,7 @@ func (s *Scheduler) RunBalanceRefreshNow() bool {
 			if upstream.RequiresLogin(err) {
 				if s.cfg.Pool.DisableCurrentSession(a, sentToken) {
 					up.PauseResourceScans(uid, "余额同步")
+					revokedInThisRun = true
 					log.Printf("WARN: [balance] uid=%s session_revoked，已停止刷新，请重新登录", logfmt.UID8(uid))
 				}
 				return
@@ -1071,6 +1090,9 @@ func (s *Scheduler) RunBalanceRefreshNow() bool {
 				// 先刷新一次 token 再重试同一请求；刷新/认证失败由统一辅助处理，
 				// 已实证 401 不再走「AT 仍可用」免死金牌误判，直接返回。
 				if !s.handleAuthRefresh401("balance", a, err, st.Disabled) {
+					if up.ResourceScanPaused() {
+						revokedInThisRun = true
+					}
 					return
 				}
 				sentToken = a.AccessTokenValue()
@@ -1078,6 +1100,7 @@ func (s *Scheduler) RunBalanceRefreshNow() bool {
 				if upstream.RequiresLogin(err) {
 					if s.cfg.Pool.DisableCurrentSession(a, sentToken) {
 						up.PauseResourceScans(uid, "余额同步")
+						revokedInThisRun = true
 						log.Printf("WARN: [balance] uid=%s session_revoked，已停止刷新，请重新登录", logfmt.UID8(uid))
 					}
 					return
@@ -1101,7 +1124,7 @@ func (s *Scheduler) RunBalanceRefreshNow() bool {
 			s.cfg.Pool.UpdateResourceDetail(uid, detail.Remain, detail.EarliestExpire, detail.Urgent24hRemain, detail.Urgent72hRemain, pkgs...)
 			s.cfg.Pool.ReenableIfCredits(uid, detail.Remain, detail.Size)
 		})
-		if up.ResourceScanPaused() {
+		if revokedInThisRun || (!manual && up.ResourceScanPaused()) {
 			return false
 		}
 	}

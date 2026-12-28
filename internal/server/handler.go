@@ -780,12 +780,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stickyUID := ""
-	chunkSticky := h.cfg.Session != nil && stickyKey != "" && h.cfg.Pool.SchedulePolicy().ChunkQuotaCredits > 0
-	if chunkSticky {
-		// New conversations start on the scheduler's active chunk. Only an
-		// existing live binding can take precedence over the next chunk.
-		stickyUID, _ = h.cfg.Session.Bound(stickyKey)
-	} else if h.cfg.Session != nil && stickyKey != "" {
+	if h.cfg.Session != nil && stickyKey != "" {
 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
 		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
 		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
@@ -952,22 +947,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话吊销防连杀：记录本请求内已因 Session has been revoked 轮转的次数。
 	revokedRotates := 0
 
-	sessionBusy := func() {
-		st.status = http.StatusServiceUnavailable
-		writeOpenAIError(w, st.status, "session_busy", "当前会话的账号正在处理其他请求，请稍后重试。")
-	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// Manual pin > eligible existing binding > new conversation scheduler.
+		// 选号：Phase 3 主刷分块与临期加权调度（已建立会话也服从主刷分块与临期加权）。
+		// 若启用了分块调度（ChunkQuotaCredits > 0），由 Pool 主导分块与切号；
+		// 当未启用分块调度（ChunkQuotaCredits <= 0）时，遵从会话粘性号优先。
 		var acct *auth.Auth
-		pinned := h.cfg.Pool.PinnedUIDForRealm(realm)
-		if pinned == "" && stickyUID != "" {
-			var full bool
-			acct, full = h.cfg.Pool.PickBound(stickyUID, bareModel, realm)
-			if full && chunkSticky {
-				sessionBusy()
-				return
-			}
-			if acct == nil {
+		if h.cfg.Pool.PinnedUIDForRealm(realm) == "" && h.cfg.Pool.SchedulePolicy().ChunkQuotaCredits <= 0 && stickyUID != "" {
+			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
+			if acct == nil || (realm != "" && acct.Realm() != realm) {
+				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
 				unbindSticky()
 			}
 		}
@@ -999,10 +987,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
 		if !h.cfg.Pool.Acquire(acct.UID) {
-			if chunkSticky && acct.UID == stickyUID {
-				sessionBusy()
-				return
-			}
 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
 			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
 			if stickyUID != "" && acct.UID == stickyUID {
@@ -1011,13 +995,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 		heldUID = acct.UID
-		if chunkSticky && pinned == "" {
-			if !h.cfg.Session.Claim(stickyKey, acct.UID) {
-				sessionBusy()
-				return
-			}
-			stickyUID = acct.UID
-		}
 
 		// token 临近过期 → 先 refresh（失败冷却换号）。
 		// 使用 RefreshTokenIfNeeded：单飞锁内二次确认到期并原子落盘（BackfillRealm +
@@ -1027,7 +1004,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); rerr != nil {
 				lastErr = rerr
 				revoked := upstream.IsSessionRevoked(rerr)
-				if revoked && h.stopRevokedLogin(acct, priorToken, replayKey) {
+				if revoked && h.disableRevokedLogin(acct, priorToken) {
 					log.Printf("WARN: [pool] pre-refresh uid=%s: session_revoked，已停用，需重新登录", logfmt.UID8(acct.UID))
 				}
 				if (!revoked && !h.cfg.Pool.CurrentLogin(acct)) || acct.AccessTokenValue() != priorToken || h.cfg.Pool.AuthByUID(acct.UID) != acct {
@@ -1040,6 +1017,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if revoked {
 					fail(acct.UID)
 					if revokedRotates >= h.cfg.RevokedRotateMax {
+						h.guardRevokedTurn(acct, priorToken, replayKey)
 						st.status = h.revokedStatus()
 						w.Header().Set("X-Should-Retry", "false")
 						writeOpenAIError(w, st.status, "session_revoked",
@@ -1345,15 +1323,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			if (kind == upstream.ErrAuthInvalid || kind == upstream.ErrSessionDead) &&
 				upstream.RequiresLogin(&upstream.Error{Kind: kind, Msg: string(respBody), Challenge: challenge}) {
-				if h.stopRevokedLogin(acct, sentToken, replayKey) {
+				if h.disableRevokedLogin(acct, sentToken) {
 					log.Printf("WARN: [chat] uid=%s session_revoked，已停止刷新，请重新登录", logfmt.UID8(acct.UID))
 				}
 				fail(acct.UID)
-				st.status = h.revokedStatus()
-				w.Header().Set("X-Should-Retry", "false")
-				writeOpenAIError(w, st.status, "session_revoked",
-					"WorkBuddy 已撤销本次请求使用的会话。请检查账号登录状态，无需更换本地 API 密钥。")
-				return
+				if revokedRotates >= h.cfg.RevokedRotateMax {
+					h.guardRevokedTurn(acct, sentToken, replayKey)
+					st.status = h.revokedStatus()
+					w.Header().Set("X-Should-Retry", "false")
+					writeOpenAIError(w, st.status, "session_revoked",
+						"WorkBuddy 已撤销本次请求使用的会话。请检查账号登录状态，无需更换本地 API 密钥。")
+					return
+				}
+				revokedRotates++
+				continue
 			}
 			outcome := h.applyAttemptPolicy(acct, sentToken, replayKey, kind, string(respBody), bareModel, challenge)
 			switch outcome {
@@ -1370,6 +1353,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			fail(acct.UID)
 			if outcome == loginRevoked {
 				if revokedRotates >= h.cfg.RevokedRotateMax {
+					h.guardRevokedTurn(acct, sentToken, replayKey)
 					st.status = h.revokedStatus()
 					w.Header().Set("X-Should-Retry", "false")
 					writeOpenAIError(w, st.status, "session_revoked",
@@ -2103,11 +2087,7 @@ func (h *Handler) noteUpstreamSuccess(acct *auth.Auth, stickyKey string) {
 	uid := acct.UID
 	h.cfg.Pool.NoteSuccess(uid)
 	if stickyKey != "" && h.cfg.Session != nil {
-		if h.cfg.Pool.PinnedUIDForRealm(acct.Realm()) == uid {
-			h.cfg.Session.Bind(stickyKey, uid)
-		} else {
-			h.cfg.Session.Claim(stickyKey, uid)
-		}
+		h.cfg.Session.Bind(stickyKey, uid)
 	}
 }
 

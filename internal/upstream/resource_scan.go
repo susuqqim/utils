@@ -15,10 +15,22 @@ func (c *Client) BeginResourceScan() bool {
 	return true
 }
 
+// BeginManualResourceScan enforces concurrency mutex for an explicit user-triggered
+// balance refresh in the panel without being blocked by an earlier background pause.
+func (c *Client) BeginManualResourceScan() bool {
+	return c.scanRunning.CompareAndSwap(false, true)
+}
+
 func (c *Client) EndResourceScan() { c.scanRunning.Store(false) }
 
 func (c *Client) ResourceScanPaused() bool {
 	return time.Now().UnixNano() < c.scanUntil.Load()
+}
+
+// ClearResourceScanPause lifts any revocation-triggered background scan pause
+// after an account is re-authenticated or imported in the panel.
+func (c *Client) ClearResourceScanPause() {
+	c.scanUntil.Store(0)
 }
 
 func (c *Client) PauseResourceScans(uid, source string) {

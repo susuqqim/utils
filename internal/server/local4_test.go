@@ -47,34 +47,66 @@ func local4Fixture() (*pool.Pool, *session.Router) {
 	return p, sess
 }
 
-func TestBoundAtCapacityWaitsInsteadOfSwitching(t *testing.T) {
+func TestBusyAccountOverflowsToIdleHealthyAccount(t *testing.T) {
+	for _, chunkCredits := range []float64{25, 0} {
+		t.Run(fmt.Sprintf("chunk=%.0f", chunkCredits), func(t *testing.T) {
+			p, sess := local4Fixture()
+			p.SetSchedulePolicy(pool.SchedulePolicy{ChunkQuotaCredits: chunkCredits})
+			p.SetMaxInFlight(1)
+			body := scopedTestBody("A", "1")
+			key := session.ConversationFingerprint([]byte(body))
+			sess.Bind(key, "a1")
+			if !p.Acquire("a1") {
+				t.Fatal("cannot simulate a busy account")
+			}
+			defer p.Release("a1")
+			var hitA2 atomic.Int32
+			up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+				if authz == "Bearer test-two" {
+					hitA2.Add(1)
+				}
+				return 200, sseOK, true
+			})
+			h := NewHandler(Config{Pool: p, Session: sess, Upstream: up})
+			rec := local4Chat(h, body)
+			if rec.Code != 200 || hitA2.Load() != 1 {
+				t.Fatalf("busy bound account must overflow to idle a2, status=%d hitA2=%d body=%s", rec.Code, hitA2.Load(), rec.Body.String())
+			}
+			// Sticky binding should converge to the account that succeeded.
+			if uid, ok := sess.Bound(key); !ok || uid != "a2" {
+				t.Fatalf("sticky binding should converge to a2, got uid=%q ok=%v", uid, ok)
+			}
+		})
+	}
+}
+
+func TestExplicitRevocationRespectsRevokedRotateMax(t *testing.T) {
 	p, sess := local4Fixture()
-	p.SetMaxInFlight(1)
-	body := scopedTestBody("A", "1")
-	key := session.ConversationFingerprint([]byte(body))
-	sess.Bind(key, "a1")
-	if !p.Acquire("a1") {
-		t.Fatal("cannot simulate a busy account")
-	}
-	var calls atomic.Int32
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		calls.Add(1)
-		if authz != "Bearer test-one" {
-			t.Error("busy binding crossed accounts")
+	p.SetRandomSource(func(n int64) int64 { return 0 })
+	body := scopedTestBody("rotate", "1")
+	var a1Calls, a2Calls, refreshes atomic.Int32
+	up := fakeUpstreamHdr(t, func(r *http.Request) (int, string, http.Header) {
+		if strings.Contains(r.URL.Path, "token/refresh") {
+			refreshes.Add(1)
+			return 401, "refresh token revoked", nil
 		}
-		return 200, sseOK, true
+		if r.Header.Get("Authorization") == "Bearer test-one" {
+			a1Calls.Add(1)
+			return 401, gwHTML401, http.Header{"Www-Authenticate": {`Bearer error="invalid_token", error_description="Session has been revoked, please login again"`}}
+		}
+		a2Calls.Add(1)
+		return 200, sseOK, http.Header{"Content-Type": {"text/event-stream"}}
 	})
-	h := NewHandler(Config{Pool: p, Session: sess, Upstream: up})
+	h := NewHandler(Config{Pool: p, Session: sess, Upstream: up, DistinguishUpstreamAuth: true, RevokedRotateMax: 1})
 	rec := local4Chat(h, body)
-	if rec.Code != 503 || rec.Header().Get("Retry-After") != "5" || openAIErrorCode(t, rec.Body.Bytes()) != "session_busy" || calls.Load() != 0 {
-		t.Fatalf("busy status=%d calls=%d", rec.Code, calls.Load())
+	if rec.Code != 200 || a1Calls.Load() != 1 || a2Calls.Load() != 1 || refreshes.Load() != 0 {
+		t.Fatalf("expected rotate to healthy a2 with 0 refreshes: status=%d a1=%d a2=%d ref=%d", rec.Code, a1Calls.Load(), a2Calls.Load(), refreshes.Load())
 	}
-	p.Release("a1")
-	if uid, ok := sess.Bound(key); !ok || uid != "a1" {
-		t.Fatal("busy binding lost")
+	if st, _ := p.Status("a1"); !st.Disabled {
+		t.Fatalf("revoked a1 must be disabled")
 	}
-	if rec = local4Chat(h, body); rec.Code != 200 || calls.Load() != 1 {
-		t.Fatalf("resume status=%d calls=%d", rec.Code, calls.Load())
+	if len(h.stoppedTurns) != 0 {
+		t.Fatalf("rotated successful turn must not remain blocked in stoppedTurns")
 	}
 }
 

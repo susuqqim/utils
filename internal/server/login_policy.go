@@ -33,7 +33,7 @@ func (h *Handler) applyAttemptPolicy(a *auth.Auth, token string, key [32]byte, k
 	}
 	e := &upstream.Error{Kind: kind, Msg: body, Challenge: challenge}
 	if upstream.RequiresLogin(e) || (kind == upstream.ErrSessionDead && upstream.IsSessionRevoked(e)) {
-		h.stopRevokedLogin(a, token, key)
+		h.disableRevokedLogin(a, token)
 		return loginRevoked
 	}
 	if kind == upstream.ErrSessionDead {
@@ -44,7 +44,7 @@ func (h *Handler) applyAttemptPolicy(a *auth.Auth, token string, key [32]byte, k
 	// client deduplicates refreshes and caches failures for 30 seconds.
 	if a.RefreshTokenValue() == "" {
 		if upstream.IsSessionRevoked(e) {
-			h.stopRevokedLogin(a, token, key)
+			h.disableRevokedLogin(a, token)
 			return loginRevoked
 		}
 		p.DisableLoginIfCurrent(a, token, "401 invalid_token (missing refresh token)")
@@ -53,7 +53,7 @@ func (h *Handler) applyAttemptPolicy(a *auth.Auth, token string, key [32]byte, k
 	err := h.cfg.Upstream.RefreshAfter401For(a, token)
 	if !p.CurrentLogin(a) || (err != nil && a.AccessTokenValue() != token) {
 		if upstream.IsSessionRevoked(err) || upstream.IsSessionRevoked(e) {
-			h.stopRevokedLogin(a, token, key)
+			h.disableRevokedLogin(a, token)
 		}
 		return loginReplaced
 	}
@@ -62,7 +62,7 @@ func (h *Handler) applyAttemptPolicy(a *auth.Auth, token string, key [32]byte, k
 		return policyApplied
 	}
 	if upstream.IsSessionRevoked(err) || upstream.IsSessionRevoked(e) {
-		h.stopRevokedLogin(a, token, key)
+		h.disableRevokedLogin(a, token)
 		return loginRevoked
 	}
 	var response *upstream.Error
