@@ -95,12 +95,19 @@ type ScheduleConfig struct {
 	TaskAccountDelay string `json:"task_account_delay"`
 	// TaskAccountJitter 账号遍历间随机抖动上限（默认 "3s"，上限 60s，"0"/"0s" 关闭）。
 	TaskAccountJitter string `json:"task_account_jitter"`
+	// SessionHeartbeatEnabled 可选的官方桌面端会话上报与定时心跳（默认 false，零额外流量）。
+	SessionHeartbeatEnabled bool `json:"session_heartbeat_enabled"`
+	// SessionHeartbeatMinSeconds 心跳最小间隔秒数（默认 60，范围 10..3600）。
+	SessionHeartbeatMinSeconds int `json:"session_heartbeat_min_seconds"`
+	// SessionHeartbeatCNOnly 仅对国内版（CN）账号执行桌面端会话心跳（默认 true）。
+	SessionHeartbeatCNOnly *bool `json:"session_heartbeat_cn_only,omitempty"`
 
 	// 解析后时长（json:"-" 不参与序列化）。
-	KeepaliveRenewBeforeD time.Duration `json:"-"`
-	TaskSlotJitterD       time.Duration `json:"-"`
-	TaskAccountDelayD     time.Duration `json:"-"`
-	TaskAccountJitterD    time.Duration `json:"-"`
+	KeepaliveRenewBeforeD       time.Duration `json:"-"`
+	TaskSlotJitterD             time.Duration `json:"-"`
+	TaskAccountDelayD           time.Duration `json:"-"`
+	TaskAccountJitterD          time.Duration `json:"-"`
+	SessionHeartbeatMinInterval time.Duration `json:"-"`
 }
 
 // normalizeTaskTiming 归一化并校验新增排程时长：空串回落默认值，"0"/"0s" 保留为显式关闭，
@@ -130,6 +137,20 @@ func (s *ScheduleConfig) normalizeTaskTiming() error {
 	}
 	if s.TaskAccountJitterD, err = parseNonNegDuration("schedule.task_account_jitter", s.TaskAccountJitter, 60*time.Second); err != nil {
 		return err
+	}
+	if s.SessionHeartbeatMinSeconds <= 0 {
+		s.SessionHeartbeatMinSeconds = 60
+	}
+	if s.SessionHeartbeatMinSeconds < 10 {
+		s.SessionHeartbeatMinSeconds = 10
+	}
+	if s.SessionHeartbeatMinSeconds > 3600 {
+		s.SessionHeartbeatMinSeconds = 3600
+	}
+	s.SessionHeartbeatMinInterval = time.Duration(s.SessionHeartbeatMinSeconds) * time.Second
+	if s.SessionHeartbeatCNOnly == nil {
+		cnOnly := true
+		s.SessionHeartbeatCNOnly = &cnOnly
 	}
 	return nil
 }
@@ -247,9 +268,10 @@ type Config struct {
 		// 容器内无桌面端 Turing SDK，这是把外部生成的 token 注入的入口；空 = 不注入。
 		// 每号覆盖优先级：auths 文件 device_token > 本全局值 > DeviceTokenFile（文件兜底）。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-		// 读取频率限 5 分钟一次缓存，>1KB 或读失败则忽略（优雅降级不注入）。
+		// DeviceTokenFile 宿主落盘的 device token 文件或按号目录路径（可选，空 = 不读文件）。
 		DeviceTokenFile string `json:"device_token_file"`
+		// DeviceTokenIntl 国际版账号是否允许使用全局共享设备令牌（默认 false，防多号关联）。
+		DeviceTokenIntl bool `json:"device_token_intl"`
 		// ClientName 用量归属头 X-Product/X-IDE-Name/X-IDE-Type 的取值。
 		// 空（缺省）= 旧行为：X-Product="SaaS"，不设 X-IDE-*（避免行为突变）。
 		// 配 "WorkBuddy" 则三头跟随该值，匹配官方桌面端用量归因。
@@ -382,16 +404,21 @@ func Default() *Config {
 	c.Server.MaxBodyMB = 8 // 请求体上限默认 8MB
 	// 排程段默认值由 internal/config 集中维护（cmd/server 与 cmd/activity 共用，
 	// 消除 issue #49 的默认值漂移）。
+	hbCNOnly := true
 	c.Schedule = ScheduleConfig{
-		Schedule:              config.DefaultSchedule(),
-		KeepaliveRenewBefore:  "168h",
-		KeepaliveRenewBeforeD: 168 * time.Hour,
-		TaskSlotJitter:        "5m",
-		TaskSlotJitterD:       5 * time.Minute,
-		TaskAccountDelay:      "2s",
-		TaskAccountDelayD:     2 * time.Second,
-		TaskAccountJitter:     "3s",
-		TaskAccountJitterD:    3 * time.Second,
+		Schedule:                    config.DefaultSchedule(),
+		KeepaliveRenewBefore:        "168h",
+		KeepaliveRenewBeforeD:       168 * time.Hour,
+		TaskSlotJitter:              "5m",
+		TaskSlotJitterD:             5 * time.Minute,
+		TaskAccountDelay:            "2s",
+		TaskAccountDelayD:           2 * time.Second,
+		TaskAccountJitter:           "3s",
+		TaskAccountJitterD:          3 * time.Second,
+		SessionHeartbeatEnabled:     false,
+		SessionHeartbeatMinSeconds:  60,
+		SessionHeartbeatCNOnly:      &hbCNOnly,
+		SessionHeartbeatMinInterval: 60 * time.Second,
 	}
 	c.Upstream.TimeoutSeconds = 120
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
@@ -675,6 +702,26 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_INTL"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Upstream.DeviceTokenIntl = b
+		}
+	}
+	if v := os.Getenv("WB2A_SESSION_HEARTBEAT_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Schedule.SessionHeartbeatEnabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_SESSION_HEARTBEAT_MIN_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Schedule.SessionHeartbeatMinSeconds = n
+		}
+	}
+	if v := os.Getenv("WB2A_SESSION_HEARTBEAT_CN_ONLY"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Schedule.SessionHeartbeatCNOnly = &b
+		}
 	}
 	if v := os.Getenv("WB2A_CLIENT_NAME"); v != "" {
 		c.Upstream.ClientName = v

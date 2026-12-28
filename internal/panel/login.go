@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -34,6 +35,7 @@ const (
 	upstreamBaseGlobal  = "https://www.workbuddy.ai"
 	originRefererCN     = "https://www.codebuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
+	cnCustomChannelID   = "109144"
 )
 
 var cnDevFallbackSeq atomic.Uint64
@@ -160,6 +162,10 @@ func doJSONWithClient(client *http.Client, method, fullURL, bearer string, body 
 }
 
 func doJSONWithClientDevice(client *http.Client, method, fullURL, bearer string, body io.Reader, origin, deviceID, deviceName string) (json.RawMessage, int, error) {
+	return doJSONWithClientDeviceExtra(client, method, fullURL, bearer, body, origin, deviceID, deviceName, nil)
+}
+
+func doJSONWithClientDeviceExtra(client *http.Client, method, fullURL, bearer string, body io.Reader, origin, deviceID, deviceName string, extra map[string]string) (json.RawMessage, int, error) {
 	if client == nil {
 		client = loginHTTP
 	}
@@ -168,6 +174,11 @@ func doJSONWithClientDevice(client *http.Client, method, fullURL, bearer string,
 		return nil, 0, err
 	}
 	commonHeadersWithDevice(req, origin, deviceID, deviceName)
+	for k, v := range extra {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
@@ -190,6 +201,25 @@ func doJSONWithClientDevice(client *http.Client, method, fullURL, bearer string,
 	return env.Data, resp.StatusCode, nil
 }
 
+// loginDeviceTokenFor 读取 OAuth 登录阶段（auth/state、auth/token）可用的 X-Device-Token。
+// 优先环境变量，其次复用 upstream.Client 外部来源；未配置时返回空串不注入。
+func (p *Panel) loginDeviceTokenFor(realm string) string {
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) {
+		return v
+	}
+	if fp := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); fp != "" {
+		if b, err := os.ReadFile(fp); err == nil {
+			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) {
+				return v
+			}
+		}
+	}
+	if p == nil || p.cfg.Upstream == nil {
+		return ""
+	}
+	return p.cfg.Upstream.LoginDeviceToken(realm)
+}
+
 // loginStart 发起设备授权：POST auth/state 拿授权 URL。
 // body 可带 {"realm":"global"}（缺省 cn）；state 会话记 realm，poll 同 realm 落盘。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
@@ -206,11 +236,16 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	epState, _, _, origin := loginEndpoints(realm)
 	devID, devName := "", ""
+	stateExtra := map[string]string{}
 	if realm != "global" {
 		devID = newCNDeviceID()
 		devName = cnDeviceNameFor(runtime.GOOS)
+		stateExtra["X-Custom-Channel-Id"] = cnCustomChannelID
 	}
-	data, status, err := doJSONWithClientDevice(p.loginClient(), http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin, devID, devName)
+	if dt := p.loginDeviceTokenFor(realm); dt != "" {
+		stateExtra["X-Device-Token"] = dt
+	}
+	data, status, err := doJSONWithClientDeviceExtra(p.loginClient(), http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin, devID, devName, stateExtra)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -260,7 +295,12 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
-	tokRaw, _, err := doJSONWithClientDevice(p.loginClient(), http.MethodGet, epToken+state, "", nil, origin, sess.deviceID, sess.deviceName)
+	// 配置了 X-Device-Token 时在换票阶段一并携带，让签发出的 session 自带设备证明。
+	tokExtra := map[string]string{}
+	if dt := p.loginDeviceTokenFor(sess.realm); dt != "" {
+		tokExtra["X-Device-Token"] = dt
+	}
+	tokRaw, _, err := doJSONWithClientDeviceExtra(p.loginClient(), http.MethodGet, epToken+state, "", nil, origin, sess.deviceID, sess.deviceName, tokExtra)
 	if err != nil {
 		// pending / 未完成：面板前端继续轮询。
 		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
@@ -311,6 +351,8 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
+		DeviceID:     sess.deviceID,
+		DeviceName:   sess.deviceName,
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
 	// global 登录：落盘 auth.realm=global（Realm() 按此判域；不写则依赖 domain 后缀回落）。
@@ -323,11 +365,11 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// CN 也显式补 realm 键（幂等），让 auth 文件形态统一（与 LoadDir 存量迁移对齐）。
 		_, _ = a.BackfillRealm()
 	}
-	if err := a.SaveAtomic(); err != nil {
+	if err := p.cfg.Pool.InstallLogin(a); err != nil {
 		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
 		return
 	}
-	p.cfg.Pool.Add(a)
+
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 	// 可用账号集变了：立即失效积分构成缓存，避免 5 分钟 TTL 内页面仍显示旧集合。
 	p.invalidatePackagesCache()

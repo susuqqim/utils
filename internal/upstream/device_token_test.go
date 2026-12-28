@@ -137,11 +137,11 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 1KB 时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 128 KiB 时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 2048)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", deviceTokenFileMaxLen+1)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)

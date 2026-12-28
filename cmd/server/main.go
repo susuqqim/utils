@@ -28,6 +28,7 @@ import (
 	"workbuddy2api/internal/autostart"
 	"workbuddy2api/internal/livecfg"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/monitor"
 	"workbuddy2api/internal/panel"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/redisstore"
@@ -270,6 +271,11 @@ func main() {
 	}
 
 	up := upstream.New()
+	healthMonitor := monitor.New(stateSibling(cfg.StateFile, "monitor.json"), tray.Notify)
+	up.SaveRefresh = p.SaveRefresh
+	up.CurrentLogin = p.CurrentLogin
+	up.OnAuthEvent = healthMonitor.AuthEvent
+	up.ResourceScanPause = cfg.RestrictionPauseD
 	// 积分保底的目录倍率兜底：pool 不依赖 upstream 包，用闭包注入（每次调用读实时快照）。
 	p.SetModelRateOf(func(realm, model string) string { return up.ModelRate(realm, model) })
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
@@ -310,9 +316,10 @@ func main() {
 	// 版本段（upstream.client_version / cli_version）：空 = 各走内置默认。
 	up.ClientVersion = cfg.Upstream.ClientVersion
 	up.CliVersion = cfg.Upstream.CliVersion
-	// 设备风控头（X-Device-Token）全局兜底 + 文件读取路径；空 = 不注入。
+	// 设备风控头（X-Device-Token）全局兜底 + 文件/目录读取路径 + 国际版全局门控；空 = 不注入。
 	up.DeviceToken = cfg.Upstream.DeviceToken
 	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
+	up.SetDeviceTokenIntl(cfg.Upstream.DeviceTokenIntl)
 	// 用量归属头（X-Product/X-IDE-*）+ 客户端 IP 透传开关（见 ChatHeaders / handler）。
 	up.ClientName = cfg.Upstream.ClientName
 	// 出站身份预设（wb / vscode / cli）：空 = 历史行为，零回归。
@@ -337,29 +344,32 @@ func main() {
 	}
 
 	sch := scheduler.New(scheduler.Config{
-		Pool:                   p,
-		Upstream:               up,
-		CheckinHours:           cfg.Schedule.CheckinHours,
-		GrowthHours:            cfg.Schedule.GrowthHours,
-		TravelHours:            cfg.Schedule.TravelHours,
-		ActivityHours:          cfg.Schedule.ActivityHours,
-		KeepaliveHours:         cfg.Schedule.KeepaliveHours,
-		CatHours:               cfg.Schedule.CatHours,
-		BlackcatHours:          cfg.Schedule.BlackcatHours,
-		ActivityReportCount:    cfg.Schedule.ActivityReportCount,
-		KeepaliveRenewBefore:   cfg.Schedule.KeepaliveRenewBeforeD,
-		TaskSlotJitter:         cfg.Schedule.TaskSlotJitterD,
-		TaskAccountDelay:       cfg.Schedule.TaskAccountDelayD,
-		TaskAccountJitter:      cfg.Schedule.TaskAccountJitterD,
-		CheckinDisabled:        !cfg.Schedule.CheckinEnabled,
-		GrowthDisabled:         !cfg.Schedule.GrowthEnabled,
-		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
-		EnterpriseGate:         cfg.EnterpriseGate,
-		TravelDisabled:         !cfg.Schedule.TravelEnabled,
-		ActivityDisabled:       !cfg.Schedule.ActivityEnabled,
-		KeepaliveDisabled:      !cfg.Schedule.KeepaliveEnabled,
-		CatDisabled:            !cfg.Schedule.CatEnabled,
-		BlackcatDisabled:       !cfg.Schedule.BlackcatEnabled,
+		Pool:                        p,
+		Upstream:                    up,
+		CheckinHours:                cfg.Schedule.CheckinHours,
+		GrowthHours:                 cfg.Schedule.GrowthHours,
+		TravelHours:                 cfg.Schedule.TravelHours,
+		ActivityHours:               cfg.Schedule.ActivityHours,
+		KeepaliveHours:              cfg.Schedule.KeepaliveHours,
+		CatHours:                    cfg.Schedule.CatHours,
+		BlackcatHours:               cfg.Schedule.BlackcatHours,
+		ActivityReportCount:         cfg.Schedule.ActivityReportCount,
+		KeepaliveRenewBefore:        cfg.Schedule.KeepaliveRenewBeforeD,
+		TaskSlotJitter:              cfg.Schedule.TaskSlotJitterD,
+		TaskAccountDelay:            cfg.Schedule.TaskAccountDelayD,
+		TaskAccountJitter:           cfg.Schedule.TaskAccountJitterD,
+		CheckinDisabled:             !cfg.Schedule.CheckinEnabled,
+		GrowthDisabled:              !cfg.Schedule.GrowthEnabled,
+		IncludeDisabledInTasks:      cfg.Schedule.IncludeDisabledInTasks,
+		EnterpriseGate:              cfg.EnterpriseGate,
+		TravelDisabled:              !cfg.Schedule.TravelEnabled,
+		ActivityDisabled:            !cfg.Schedule.ActivityEnabled,
+		KeepaliveDisabled:           !cfg.Schedule.KeepaliveEnabled,
+		CatDisabled:                 !cfg.Schedule.CatEnabled,
+		BlackcatDisabled:            !cfg.Schedule.BlackcatEnabled,
+		SessionHeartbeatEnabled:     cfg.Schedule.SessionHeartbeatEnabled,
+		SessionHeartbeatMinInterval: cfg.Schedule.SessionHeartbeatMinInterval,
+		SessionHeartbeatCNOnly:      cfg.Schedule.SessionHeartbeatCNOnly == nil || *cfg.Schedule.SessionHeartbeatCNOnly,
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
@@ -539,7 +549,9 @@ func main() {
 	if cfg.Upstream.ProxyURL != "" {
 		loginTransport = up.HTTP.Transport
 	}
+
 	pn := panel.New(panel.Config{
+		Monitor:        healthMonitor,
 		Pool:           p,
 		Usage:          rec,
 		Upstream:       up,
@@ -662,18 +674,20 @@ func main() {
 	server.SetChatLogOutput(io.MultiWriter(pn.Logs(), ignoreWriteErr(os.Stdout)))
 
 	h := server.NewHandler(server.Config{
-		Pool:         p,
-		Upstream:     up,
-		HiddenModels: cfg.HiddenModels,
-		APIKey:       cfg.APIKey,
-		Session:      sessRouter,
-		StickyCount:  sessCount,
-		RedisMode:    redisMode,
-		SoftCooldown: cfg.SoftRateDur,
-		Panel:        pn,
-		Live:         live,
-		Usage:        rec,
-		PromptMode:   cfg.Prompt.Mode,
+		DistinguishUpstreamAuth: true,
+		Monitor:                 healthMonitor,
+		Pool:                    p,
+		Upstream:                up,
+		HiddenModels:            cfg.HiddenModels,
+		APIKey:                  cfg.APIKey,
+		Session:                 sessRouter,
+		StickyCount:             sessCount,
+		RedisMode:               redisMode,
+		SoftCooldown:            cfg.SoftRateDur,
+		Panel:                   pn,
+		Live:                    live,
+		Usage:                   rec,
+		PromptMode:              cfg.Prompt.Mode,
 		// 【P1-7】上游风控限制防连坐
 		RestrictedRotateMax:   cfg.Pool.RestrictedRotateMax,
 		RevokedRotateMax:      cfg.Pool.RevokedRotateMax,
@@ -688,10 +702,12 @@ func main() {
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go gosafe.Do("health monitor", func() { healthMonitor.Run(ctx, p) })
 	defer stop()
 	serverStop = stop
 	go gosafe.Do("scheduler run", func() { sch.Run(ctx) })
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
+	sch.StartSessionHeartbeat(ctx)
 	// 启动即预热模型积分倍率表（上游 a4557dc）：倍率表只在 FetchModels /
 	// FetchGlobalModelInfos 成功时填充，两者均懒触发 —— 不预热的话，重启后到首次
 	// /v1/models 或面板模型页被访问之前 ModelRate 恒空，保底会把触底号当"收费未知"
@@ -700,7 +716,7 @@ func main() {
 	// 资产画像同步（启动后一次 + 每小时一次）受 schedule.resource_sync_enabled 控制：
 	// 它是唯一此前**无法关闭**的定期上游调用，测试/离线实例需要零上游消耗时必须能关（第十轮审计 F1）。
 	if cfg.Schedule.ResourceSyncEnabled {
-		go gosafe.Do("resource sync", func() { syncAllResources(ctx, p, up, cfg.AuthDir) })
+		go gosafe.Do("resource sync", func() { syncAllResources(ctx, p, up) })
 	} else {
 		log.Printf("resource sync: 已按配置关闭（schedule.resource_sync_enabled=false，不会打上游）")
 	}
@@ -997,6 +1013,12 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		newCfg.Schedule.TaskAccountJitterD)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 	sch.SetEnterpriseGate(newCfg.EnterpriseGate)
+	up.SetDeviceTokenIntl(newCfg.Upstream.DeviceTokenIntl)
+	sch.SetSessionHeartbeat(
+		newCfg.Schedule.SessionHeartbeatEnabled,
+		newCfg.Schedule.SessionHeartbeatMinInterval,
+		newCfg.Schedule.SessionHeartbeatCNOnly == nil || *newCfg.Schedule.SessionHeartbeatCNOnly,
+	)
 	// 热开积分保底（0 → 正值）时补一次倍率预热：预热原本只在启动时跑，而启动时保底通常
 	// 关闭（默认 0）⇒ 热开会让"倍率表为空"的空窗期重现（此窗口内触底号打收费模型照旧
 	// 归零）。审查 D 的 P2-7。
@@ -1187,8 +1209,21 @@ func mergedJSON(m map[string]any) []byte {
 	return b
 }
 
+// 使用池内当前凭据。启动及每小时同步都必须尊重禁用状态。
+func resourceSyncAuth(p *pool.Pool, uid string) *auth.Auth {
+	st, ok := p.Status(uid)
+	if !ok || st.Disabled {
+		return nil
+	}
+	a := p.AuthByUID(uid)
+	if a == nil || a.AccessTokenValue() == "" {
+		return nil
+	}
+	return a
+}
+
 // syncAllResources 资产数据感知：异步从上游获取各账号的实时余额与最早到期时间。
-func syncAllResources(ctx context.Context, p *pool.Pool, up *upstream.Client, authDir string) {
+func syncAllResources(ctx context.Context, p *pool.Pool, up *upstream.Client) {
 	select {
 	case <-ctx.Done():
 		return
@@ -1196,23 +1231,40 @@ func syncAllResources(ctx context.Context, p *pool.Pool, up *upstream.Client, au
 	}
 
 	doSync := func() {
-		auths, err := auth.LoadDir(authDir)
-		if err != nil || len(auths) == 0 {
+		if !up.BeginResourceScan() {
 			return
 		}
-		log.Printf("[pool] 正在执行资产数据感知同步 (账号数=%d)...", len(auths))
-		for _, a := range auths {
+		defer up.EndResourceScan()
+		accounts := p.List()
+		if len(accounts) == 0 {
+			return
+		}
+		log.Printf("[pool] 正在执行资产数据感知同步 (账号数=%d)...", len(accounts))
+		for _, account := range accounts {
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			if a.AccessToken == "" {
+			a := resourceSyncAuth(p, account.UID)
+			if a == nil {
 				continue
 			}
+			sentToken := a.AccessTokenValue()
 			detail, err := up.ResourceDetail(a)
+			if upstream.RequiresLogin(err) {
+				if p.DisableCurrentSession(a, sentToken) {
+					up.PauseResourceScans(a.UID, "资产同步")
+					log.Printf("WARN: [resource] uid=%s session_revoked，已停止资产同步，请重新登录", logfmt.UID8(a.UID))
+					break
+				}
+				continue
+			}
 			if err != nil {
 				log.Printf("WARN: [pool] 账号 %s 资产同步失败: %v", logfmt.UID8(a.UID), err)
+				continue
+			}
+			if !p.CurrentLogin(a) || sentToken != a.AccessTokenValue() {
 				continue
 			}
 			var pkgs []pool.PackageItem

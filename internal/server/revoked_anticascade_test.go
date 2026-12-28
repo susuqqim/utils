@@ -30,6 +30,15 @@ func openAIErrorCode(t *testing.T, body []byte) string {
 // and refresh returns 12153 refresh token revoked -> HTTP 401, code "session_revoked",
 // a1 disabled, a2 called 0 times.
 func TestChatSessionRevokedStopsRotationByDefault(t *testing.T) {
+	testChatRevocation(t, "Session has been revoked", 1)
+}
+
+func TestChatExplicitReloginRequiresNoRefresh(t *testing.T) {
+	testChatRevocation(t, "Session has been revoked, please login again", 0)
+}
+
+func testChatRevocation(t *testing.T, description string, wantRefresh int32) {
+	t.Helper()
 	var a1ChatCalls, a1RefreshCalls, a2Calls atomic.Int32
 	up := fakeUpstreamHdr(t, func(r *http.Request) (int, string, http.Header) {
 		authz := r.Header.Get("Authorization")
@@ -48,7 +57,7 @@ func TestChatSessionRevokedStopsRotationByDefault(t *testing.T) {
 		a1ChatCalls.Add(1)
 		return http.StatusUnauthorized, gwHTML401, http.Header{
 			"Content-Type":     []string{"text/html"},
-			"Www-Authenticate": []string{`Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked"`},
+			"Www-Authenticate": []string{`Bearer realm="copilot", error="invalid_token", error_description="` + description + `"`},
 		}
 	})
 
@@ -72,8 +81,8 @@ func TestChatSessionRevokedStopsRotationByDefault(t *testing.T) {
 	if !ok || !st1.Disabled {
 		t.Fatalf("a1 should be disabled, got ok=%v st=%+v", ok, st1)
 	}
-	if a1ChatCalls.Load() != 1 || a1RefreshCalls.Load() != 1 {
-		t.Fatalf("expected a1 chat=1 refresh=1, got chat=%d refresh=%d", a1ChatCalls.Load(), a1RefreshCalls.Load())
+	if a1ChatCalls.Load() != 1 || a1RefreshCalls.Load() != wantRefresh {
+		t.Fatalf("expected a1 chat=1 refresh=%d, got chat=%d refresh=%d", wantRefresh, a1ChatCalls.Load(), a1RefreshCalls.Load())
 	}
 	if got := a2Calls.Load(); got != 0 {
 		t.Fatalf("a2 should not be called when RevokedRotateMax=0, got %d calls", got)
@@ -387,5 +396,25 @@ func TestPreRequestRefreshRevokedStopsRotation(t *testing.T) {
 	}
 	if a2Calls.Load() != 0 {
 		t.Fatalf("a2 should be called 0 times, got %d", a2Calls.Load())
+	}
+}
+
+func TestLateChatRevocationPreservesNewLogin(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "a1", AccessToken: "at-old", RefreshToken: "rt-old", ExpiresAt: 9999999999})
+	var calls atomic.Int32
+	up := fakeUpstreamHdr(t, func(r *http.Request) (int, string, http.Header) {
+		calls.Add(1)
+		p.Add(&auth.Auth{UID: "a1", AccessToken: "at-current", RefreshToken: "rt-current", ExpiresAt: 9999999999})
+		return http.StatusUnauthorized, gwHTML401, http.Header{
+			"Www-Authenticate": []string{`Bearer error="invalid_token", error_description="Session has been revoked, please login again"`},
+		}
+	})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	st, _ := p.Status("a1")
+	if st.Disabled || calls.Load() != 1 || rec.Code != 401 || p.AuthByUID("a1").AccessTokenValue() != "at-current" {
+		t.Fatalf("disabled=%v calls=%d status=%d", st.Disabled, calls.Load(), rec.Code)
 	}
 }

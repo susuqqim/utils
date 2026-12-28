@@ -3,6 +3,8 @@
 package upstream
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -225,22 +227,35 @@ func (c *Client) billingUA() string {
 // 为什么不放进 CommonHeaders：鉴权/刷新类头（refresh / FetchModels）给设备 token
 // 无意义且可能被上游风控误判为异常客户端；只在 chat/billing 业务请求注入。
 func (c *Client) resolveDeviceToken(a *auth.Auth) string {
-	if a != nil && a.DeviceToken != "" {
-		return a.DeviceToken
-	}
-	if c != nil && c.DeviceToken != "" {
-		return c.DeviceToken
-	}
-	if c != nil && c.DeviceTokenFile != "" {
-		return readDeviceTokenFile(c.DeviceTokenFile)
-	}
-	return ""
+	value, _ := c.deviceValue(a, false)
+	return value
 }
 
 // injectDeviceToken 在 req 注入 X-Device-Token 头（仅当取到非空 token）。
 func (c *Client) injectDeviceToken(req *http.Request, a *auth.Auth) {
 	if tok := c.resolveDeviceToken(a); tok != "" {
 		req.Header.Set("X-Device-Token", tok)
+	}
+}
+
+// injectIdentityHeaders 对齐 5.13.x+ 官方桌面端个人/企业号身份头族：
+//   - X-Auth-Method: bearer
+//   - X-Userinfo:    base64({"uin":"<uid>","owner_uin"?:...,"token_source":"bearer"})
+func (c *Client) injectIdentityHeaders(req *http.Request, a *auth.Auth) {
+	if a == nil || a.UID == "" || a.AccessTokenValue() == "" {
+		return
+	}
+	const method = "bearer"
+	req.Header.Set("X-Auth-Method", method)
+	payload := map[string]string{
+		"uin":          a.UID,
+		"token_source": method,
+	}
+	if ent := strings.TrimSpace(a.EnterpriseID); ent != "" {
+		payload["owner_uin"] = ent
+	}
+	if raw, err := json.Marshal(payload); err == nil {
+		req.Header.Set("X-Userinfo", base64.StdEncoding.EncodeToString(raw))
 	}
 }
 
@@ -394,8 +409,10 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	// 客户端 IP 透传：仅当 PassthroughIP=true 且本次请求 clientIP 参数非空（见 handler 设置）。
 	// 缺省 false（反代安全边界：不把内网/代理 IP 暴露给上游）。
 	c.injectClientIP(req, clientIP)
-	// 设备风控头：auth 每号 > config 全局 > 文件兜底；空则不注入（见 resolveDeviceToken）。
+	// 设备风控头：按号推送 > 按号目录 > auth 每号 > 全局推送 > config 全局 > 文件兜底。
 	c.injectDeviceToken(req, a)
+	// 5.13.x+ 身份头族（X-Auth-Method / X-Userinfo）。
+	c.injectIdentityHeaders(req, a)
 	// 会话头族（对话/请求/消息/B3 链路）：纯新增，CN/global 同构，见 injectConversationHeaders。
 	c.injectConversationHeaders(req, meta)
 }

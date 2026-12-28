@@ -115,6 +115,21 @@ var turnSalt = NewMessageID()
 // 无 body / 无 messages / 无 user 消息 / 该消息无文本 → ""（调用方回落请求级随机
 // ID，不伪造聚合键）。
 func TurnKey(body []byte) string {
+	return deriveTurnKey("", body)
+}
+
+// ScopedTurnKey distinguishes separate conversations whose last user messages
+// happen to be identical. Include the user sequence so different tasks with
+// a common preamble and final reminder also stay separate. Tool replies and
+// assistant continuations after the last user do not change this key.
+func ScopedTurnKey(scope string, body []byte) string {
+	if scope == "" {
+		return ""
+	}
+	return deriveTurnKey(scope, body)
+}
+
+func deriveTurnKey(scope string, body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
@@ -137,7 +152,18 @@ func TurnKey(body []byte) string {
 			// 不继续往前找：整轮内该消息位置恒定，往前找反而会让键随 step 漂移。
 			return ""
 		}
-		return fmt.Sprintf("u%d:%s", i, text)
+		if scope == "" {
+			return fmt.Sprintf("u%d:%s", i, text)
+		}
+		h := sha256.New()
+		fmt.Fprintf(h, "%d:%s", len(scope), scope)
+		for j, m := range obj.Messages[:i+1] {
+			if m.Role == "user" {
+				part := contentText(m.Content)
+				fmt.Fprintf(h, "|%d:%d:%s", j, len(part), part)
+			}
+		}
+		return hex.EncodeToString(h.Sum(nil))
 	}
 	return ""
 }

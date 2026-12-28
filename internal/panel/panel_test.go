@@ -38,7 +38,11 @@ func TestPanelRouteInventory(t *testing.T) {
 		"POST /panel/api/accounts/{uid}/resume",
 		"POST /panel/api/accounts/{uid}/pin", "POST /panel/api/accounts/{uid}/unpin",
 		"POST /panel/api/accounts/unpin_all", "POST /panel/api/accounts/{uid}/checkin",
-		"POST /panel/api/accounts/{uid}/balance", "POST /panel/api/accounts/{uid}/remove",
+		"POST /panel/api/accounts/{uid}/balance", "POST /panel/api/accounts/{uid}/session_probe",
+		"PUT /panel/api/accounts/{uid}/device_token", "DELETE /panel/api/accounts/{uid}/device_token",
+		"GET /panel/api/device_token", "PUT /panel/api/device_token",
+		"DELETE /panel/api/device_token", "POST /panel/api/device_token/refresh",
+		"POST /panel/api/accounts/{uid}/remove",
 		"POST /panel/api/accounts/{uid}/tasks/accept", "POST /panel/api/accounts/{uid}/tasks/accept_all",
 		"POST /panel/api/accounts/{uid}/tasks/claim", "POST /panel/api/accounts/{uid}/tasks/auto",
 		"POST /panel/api/accounts/{uid}/tasks/auto_all",
@@ -55,7 +59,7 @@ func TestPanelRouteInventory(t *testing.T) {
 		"GET /panel/api/reqlog", "POST /panel/api/travel_all",
 		"POST /panel/api/activity_all", "POST /panel/api/balance_all",
 		"POST /panel/api/keepalive_all", "POST /panel/api/usage/save",
-		"POST /panel/api/config",
+		"POST /panel/api/config", "POST /panel/api/monitor/check",
 		"POST /panel/api/system/restart", "POST /panel/api/system/shutdown",
 	}
 	seen := map[string]bool{}
