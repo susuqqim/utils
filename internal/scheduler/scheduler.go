@@ -80,6 +80,11 @@ type Config struct {
 	// 待办并执行，与面板「执行全部待办」按钮同管线）。调度器只管时点不管实现——
 	// panel 在 scheduler 之后构造，用 SetGrowthHook 事后挂载；nil 时到点跳过。
 	GrowthHook func()
+
+	// 可选的官方桌面端会话上报与心跳（默认全部关闭，零行为变更）。
+	SessionHeartbeatEnabled     bool
+	SessionHeartbeatMinInterval time.Duration
+	SessionHeartbeatCNOnly      bool
 }
 
 // Scheduler 调度器。
@@ -103,11 +108,13 @@ type Scheduler struct {
 	checkinMu sync.Mutex
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改。
-	schedMu       sync.Mutex
-	rearmSchedule chan struct{}
-	rearmBalance  chan struct{}
+	schedMu        sync.Mutex
+	rearmSchedule  chan struct{}
+	rearmBalance   chan struct{}
+	rearmHeartbeat chan struct{}
 
 	balanceInterval atomic.Int64
+	hb              sessionHeartbeatState
 }
 
 // New 构建。
@@ -148,11 +155,17 @@ func New(cfg Config) *Scheduler {
 		cfg.CatDisabled = true
 	}
 	return &Scheduler{
-		cfg:           cfg,
-		adoptTried:    make(map[string]string),
-		lastDailyChat: make(map[string]string),
-		rearmSchedule: make(chan struct{}, 1),
-		rearmBalance:  make(chan struct{}, 1),
+		cfg:            cfg,
+		adoptTried:     make(map[string]string),
+		lastDailyChat:  make(map[string]string),
+		rearmSchedule:  make(chan struct{}, 1),
+		rearmBalance:   make(chan struct{}, 1),
+		rearmHeartbeat: make(chan struct{}, 1),
+		hb: sessionHeartbeatState{
+			enabled:     cfg.SessionHeartbeatEnabled,
+			minInterval: cfg.SessionHeartbeatMinInterval,
+			cnOnly:      cfg.SessionHeartbeatCNOnly,
+		},
 	}
 }
 
@@ -732,6 +745,7 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 
 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
 		// RefreshTokenIfNeeded 为单飞调用，且成功时内部已完成 BackfillRealm + SaveAtomic。
+		refreshAccessToken := a.AccessTokenValue()
 		if err := s.cfg.Upstream.RefreshTokenIfNeeded(a, checkinRefreshSkew); err != nil {
 			log.Printf("checkin %s refresh: %v", logfmt.UID8(st.UID), err)
 			var ue *upstream.Error
@@ -741,7 +755,7 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
 					log.Printf("WARN: checkin %s: 会话/令牌已被上游吊销，已禁用（需重新登录）", logfmt.UID8(st.UID))
 				}
 			} else if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
+				if ue.ClaimSessionFailure() && s.cfg.Pool.NoteSessionDeadIfCurrent(a, refreshAccessToken) {
 					log.Printf("WARN: checkin %s: 连续 %d 次 12153 session dead — 禁用", logfmt.UID8(st.UID), pool.SessionDeadThreshold())
 				}
 			}
@@ -965,6 +979,7 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 			s.sleepAccountGap()
 		}
 		first = false
+		refreshAccessToken := a.AccessTokenValue()
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.UID8(st.UID), err)
 			var ue *upstream.Error
@@ -1002,7 +1017,7 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 					log.Printf("WARN: keepalive %s: 会话/令牌已被上游吊销，已禁用（需重新登录）", logfmt.UID8(st.UID))
 					continue
 				}
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
+				if ue.ClaimSessionFailure() && s.cfg.Pool.NoteSessionDeadIfCurrent(a, refreshAccessToken) {
 					log.Printf("WARN: keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.UID8(st.UID), pool.SessionDeadThreshold())
 				}
 				continue
@@ -1017,18 +1032,33 @@ func (s *Scheduler) RunKeepaliveNow(force ...bool) {
 	}
 }
 
-// RunBalanceRefreshNow 并发查询余额并更新池内 credits（默认跳过禁用账号；
-// schedule.include_disabled_in_tasks=true 时含禁用号）。
-// 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
-// 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
-// 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() {
-	// 并发上限（第十轮审计 F6）：旧实现对每个账号起一个 goroutine，账号数十/上百时
-	// 瞬时并发＝账号数，且与每小时资产同步、到点排程任务三路同时压同一批账号。
-	// 8 是"够快但不像攻击"的折中（上游是同一批账号，过并发只会触发限流/风控）。
-	const balanceRefreshConcurrency = 8
-	sem := make(chan struct{}, balanceRefreshConcurrency)
-	var wg sync.WaitGroup
+// RunBalanceRefreshNow serializes maintenance across both resource scans.
+// Stop the batch at the first confirmed revocation. A false return marks
+// an interrupted or suppressed scan, never a successful full synchronization.
+func (s *Scheduler) RunBalanceRefreshNow() bool {
+	return s.runBalanceRefresh(false)
+}
+
+// RunBalanceRefreshManual runs an explicit user-triggered balance refresh from
+// the panel. It still enforces single-flight mutex and stops on a new revocation,
+// but is not blocked for 15 minutes by an earlier background scan pause.
+func (s *Scheduler) RunBalanceRefreshManual() bool {
+	return s.runBalanceRefresh(true)
+}
+
+func (s *Scheduler) runBalanceRefresh(manual bool) bool {
+	up := s.cfg.Upstream
+	if manual {
+		if !up.BeginManualResourceScan() {
+			return false
+		}
+	} else {
+		if !up.BeginResourceScan() {
+			return false
+		}
+	}
+	defer up.EndResourceScan()
+	revokedInThisRun := false
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !s.includeDisabledInTasks() {
 			continue
@@ -1040,27 +1070,48 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		if s.penalized(st.UID) { // 限流/风控惩罚期内不再打（每分钟级循环最容易"越试越紧"）
 			continue
 		}
-		wg.Add(1)
-		sem <- struct{}{} // 并发上限：满员时此处阻塞（不丢账号，只是排队）
-		// uid 显式取值进闭包（原实现是 goroutine 形参；闭包捕获外层变量最容易踩到
-		// "共享变量"陷阱，显式复制最稳妥）。
 		uid := st.UID
-		go gosafe.Do("scheduler balance detail", func() {
-			defer wg.Done()
-			defer func() { <-sem }() // panic 也要归还信号量（gosafe 兜住 panic 后仍会执行 defer）
+		gosafe.Do("scheduler balance detail", func() {
+			sentToken := a.AccessTokenValue()
 			detail, err := s.cfg.Upstream.ResourceDetail(a)
+			if upstream.RequiresLogin(err) {
+				if s.cfg.Pool.DisableCurrentSession(a, sentToken) {
+					up.PauseResourceScans(uid, "余额同步")
+					revokedInThisRun = true
+					log.Printf("WARN: [balance] uid=%s session_revoked，已停止刷新，请重新登录", logfmt.UID8(uid))
+				}
+				return
+			}
+			if !s.cfg.Pool.CurrentLogin(a) || sentToken != a.AccessTokenValue() {
+				return
+			}
 			if err != nil && upstream.IsRefreshable401(err) {
 				// 【按需刷新】401（invalid_token / 边缘网关页）不代表账号真死：
 				// 先刷新一次 token 再重试同一请求；刷新/认证失败由统一辅助处理，
 				// 已实证 401 不再走「AT 仍可用」免死金牌误判，直接返回。
 				if !s.handleAuthRefresh401("balance", a, err, st.Disabled) {
+					if up.ResourceScanPaused() {
+						revokedInThisRun = true
+					}
 					return
 				}
+				sentToken = a.AccessTokenValue()
 				detail, err = s.cfg.Upstream.ResourceDetail(a)
+				if upstream.RequiresLogin(err) {
+					if s.cfg.Pool.DisableCurrentSession(a, sentToken) {
+						up.PauseResourceScans(uid, "余额同步")
+						revokedInThisRun = true
+						log.Printf("WARN: [balance] uid=%s session_revoked，已停止刷新，请重新登录", logfmt.UID8(uid))
+					}
+					return
+				}
 			}
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
 				s.notePenalty(uid, err)
+				return
+			}
+			if !s.cfg.Pool.CurrentLogin(a) || sentToken != a.AccessTokenValue() {
 				return
 			}
 			var pkgs []pool.PackageItem
@@ -1073,8 +1124,11 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			s.cfg.Pool.UpdateResourceDetail(uid, detail.Remain, detail.EarliestExpire, detail.Urgent24hRemain, detail.Urgent72hRemain, pkgs...)
 			s.cfg.Pool.ReenableIfCredits(uid, detail.Remain, detail.Size)
 		})
+		if revokedInThisRun || (!manual && up.ResourceScanPaused()) {
+			return false
+		}
 	}
-	wg.Wait()
+	return true
 }
 
 // StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
@@ -1148,10 +1202,27 @@ func (s *Scheduler) UnlockCheckin() { s.checkinMu.Unlock() }
 //   - 刷新成功 → 清 session dead 计数并返回 true（调用方立即重试 1 次）；
 //   - 刷新失败：会话被吊销 → 立即禁用；12153/授权失效 → 连续计数；其余 → 记日志+惩罚期。
 func (s *Scheduler) handleAuthRefresh401(tag string, a *auth.Auth, origErr error, disabled bool) (refreshed bool) {
-	if a == nil || !upstream.IsRefreshable401(origErr) || a.RefreshTokenValue() == "" {
+	if a == nil {
 		return false
 	}
-	rerr := s.cfg.Upstream.RefreshAfter401(a)
+	if !s.cfg.Pool.CurrentLogin(a) {
+		return false
+	}
+	token := a.AccessTokenValue()
+	if upstream.RequiresLogin(origErr) {
+		if !disabled {
+			s.cfg.Pool.DisableCurrentSession(a, token)
+			log.Printf("WARN: [%s] uid=%s session_revoked，已停止刷新，请重新登录", tag, logfmt.UID8(a.UID))
+		}
+		return false
+	}
+	if !upstream.IsRefreshable401(origErr) || a.RefreshTokenValue() == "" {
+		return false
+	}
+	rerr := s.cfg.Upstream.RefreshAfter401For(a, token)
+	if !s.cfg.Pool.CurrentLogin(a) {
+		return false
+	}
 	if rerr == nil {
 		s.cfg.Pool.ClearSessionDead(a.UID)
 		return true
@@ -1162,12 +1233,16 @@ func (s *Scheduler) handleAuthRefresh401(tag string, a *auth.Auth, origErr error
 	switch {
 	case upstream.IsSessionRevoked(origErr) || upstream.IsSessionRevoked(rerr):
 		if !disabled {
-			s.cfg.Pool.Disable(uid, "session revoked (re-login required)")
-			log.Printf("WARN: %s %s: 会话/令牌已被上游吊销，已禁用（需重新登录）: %v", tag, label, rerr)
+			if s.cfg.Pool.DisableCurrentSession(a, token) {
+				if tag == "balance" {
+					s.cfg.Upstream.PauseResourceScans(uid, "余额刷新")
+				}
+				log.Printf("WARN: %s uid=%s session_revoked，需重新登录", tag, logfmt.UID8(uid))
+			}
 		}
 	case errors.As(rerr, &rue) && (rue.Kind == upstream.ErrSessionDead || rue.Kind == upstream.ErrAuthInvalid):
 		if !disabled {
-			if s.cfg.Pool.NoteSessionDead(uid) {
+			if rue.ClaimSessionFailure() && s.cfg.Pool.NoteSessionDeadIfCurrent(a, token) {
 				log.Printf("WARN: %s %s: 连续 %d 次 12153/授权失效 — 禁用", tag, label, pool.SessionDeadThreshold())
 			}
 		}

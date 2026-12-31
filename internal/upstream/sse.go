@@ -109,6 +109,9 @@ func AggregateContextOpt(ctx context.Context, r io.Reader, opts ...StreamOption)
 				// 上游错误帧（HTTP 200 之后才出现的限流/审核等）：非流式没有可回传的
 				// 流式错误通道，必须直接报错；旧实现会把它当"成功但空回答"。
 				if em, hasErr := chunk["error"]; hasErr && em != nil {
+					if opt != nil && opt.onErrorFrame != nil {
+						opt.onErrorFrame(payload)
+					}
 					b, _ := json.Marshal(em)
 					return nil, fmt.Errorf("upstream error frame: %s", b)
 				}

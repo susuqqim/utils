@@ -81,6 +81,24 @@ type Pool struct {
 
 	// 强制指定路由账户（Pinned / Forced Routing，仅保存在内存中，重启后重置）
 	pinnedUIDs map[string]string // realm -> UID
+
+	// 账号会话吊销/恢复回调（由 main 注入，用于联动关闭账号隔离连接池与统一触发/解除波次止损熔断）。
+	onSessionRevoked func(*auth.Auth)
+	onSessionRevived func(*auth.Auth)
+}
+
+// SetOnSessionRevoked 注册账号因会话吊销首次转入禁用时的通知回调（锁外调用）。
+func (p *Pool) SetOnSessionRevoked(fn func(*auth.Auth)) {
+	p.mu.Lock()
+	p.onSessionRevoked = fn
+	p.mu.Unlock()
+}
+
+// SetOnSessionRevived 注册账号通过重新登录或人工解冻恢复时的通知回调（锁外调用）。
+func (p *Pool) SetOnSessionRevived(fn func(*auth.Auth)) {
+	p.mu.Lock()
+	p.onSessionRevived = fn
+	p.mu.Unlock()
 }
 
 // chunkState 单 realm 活跃分块状态（运行态）。
@@ -465,6 +483,40 @@ func (p *Pool) Add(a *auth.Auth) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.upsertLocked(a)
+}
+
+// InstallLogin and SaveRefresh share the pool lock so a late refresh cannot
+// overwrite a new login. No network operation runs under this lock.
+func (p *Pool) InstallLogin(a *auth.Auth) error {
+	p.mu.Lock()
+	if err := a.SaveAtomic(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	p.upsertLocked(a)
+	cb := p.onSessionRevived
+	p.mu.Unlock()
+	if cb != nil && a != nil {
+		cb(a)
+	}
+	return nil
+}
+
+func (p *Pool) SaveRefresh(a *auth.Auth) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.byUID[a.UID]
+	if e == nil || e.a != a || e.disabled {
+		return fmt.Errorf("session no longer active")
+	}
+	return a.SaveAtomic()
+}
+
+func (p *Pool) CurrentLogin(a *auth.Auth) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.byUID[a.UID]
+	return e != nil && e.a == a && !e.disabled
 }
 
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。

@@ -612,6 +612,20 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .tl-row.w .tl-dot { background: var(--warn); }
   .tl-row .tl-x { color: var(--ink-2); word-break: break-word; }
 
+#monitorBox header{flex-wrap:wrap}
+#monitorGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px;padding:14px 18px;font-size:13px;line-height:1.75}
+#monitorBox small{color:var(--ink-3);display:block;overflow-wrap:anywhere}
+#monitorBox details{border-top:1px solid var(--line);padding:10px 18px;font-size:13px}
+#monitorBox summary{cursor:pointer}
+#loginRows{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:10px 24px;max-height:390px;overflow:auto;line-height:1.75}
+#loginRows article{border-top:1px solid var(--line);padding:10px 0 0;overflow-wrap:anywhere}
+#loginRows strong{font-variant-numeric:tabular-nums}
+#loginRows .ls{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#loginRows .ls span{color:var(--ink-2)}
+#loginRows .ls .alarm{color:var(--warn)}
+#loginHint{margin:8px 0 10px}
+#monitorHistory{max-height:270px;overflow:auto;line-height:1.9;overflow-wrap:anywhere}
+#monitorBox .alarm{color:var(--warn)}
 </style>
 </head>
 <body>
@@ -700,6 +714,19 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="stat" id="statRouteMode"><div class="v" id="sRouteMode">-</div><div class="k">当前路由模式</div></div>
       </div>
 
+      <div class="box" id="monitorBox" hidden>
+        <header><h3>响应与账号监控</h3><span class="grow"></span>
+          <span class="note">首帧超过 10 秒自动测速 · 每 5 分钟最多一次</span>
+          <button class="xs" id="checkNetwork">网络测速</button></header>
+        <div id="monitorGrid">
+          <div id="monitorLatency"></div><div id="monitorNetwork"></div><div id="monitorPool"></div>
+        </div>
+        <details><summary id="loginSummary">登录与刷新诊断</summary>
+          <small id="loginHint">仅统计当前进程、当前登录的刷新。设备凭据只检查本地格式。查看此处不会发起登录、心跳或刷新。</small>
+          <div id="loginRows"></div>
+        </details>
+        <details><summary id="monitorSummary">监控记录</summary><div id="monitorHistory"></div></details>
+      </div>
       <div class="box">
         <header>
           <h3>账号池</h3>
@@ -945,6 +972,17 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <div class="grid2">
               <div class="switch"><span class="lb" title="启动后一次 + 每小时一次逐账号拉资产画像（只读端点）。测试/离线环境要「零上游消耗」时关掉">同步资产画像</span>
                 <input type="checkbox" name="resource_sync_enabled"></div>
+              <div class="switch"><span class="lb">桌面端会话上报与心跳</span>
+                <input type="checkbox" name="session_heartbeat_enabled">
+                <span class="hint">默认关闭，热生效。打开后按官方桌面端协议执行 sessions/report + heartbeat（遇 401 立刻停机）。</span></div>
+            </div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">会话心跳最小间隔（秒）</span>
+                <input name="session_heartbeat_min_seconds" type="number" min="10" max="3600" placeholder="60">
+                <span class="hint">遵循服务端 next_heartbeat_seconds，范围 10–3600 秒，热生效</span></label>
+              <div class="switch"><span class="lb">会话心跳仅国内版 (CN)</span>
+                <input type="checkbox" name="session_heartbeat_cn_only">
+                <span class="hint">默认开启，避免对国际版账号发送 CN 桌面会话心跳</span></div>
             </div>
             <div class="hr"></div>
             <div class="grid2">
@@ -1147,6 +1185,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             </div>
             <div class="switch"><span class="lb">启用国际版路由 (global.enabled)</span>
               <input type="checkbox" name="global_enabled"></div>
+            <div class="switch"><span class="lb">国际版允许全局设备令牌 (upstream.device_token_intl)</span>
+              <input type="checkbox" name="device_token_intl">
+              <span class="hint">默认关闭，防止多国际号共用同一全局 X-Device-Token；按号独立推送/目录文件不受限，热生效</span></div>
             <div class="hr"></div>
             <div class="grid2">
               <label class="fld"><span class="lb">系统提示词模式</span>

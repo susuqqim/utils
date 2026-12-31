@@ -105,8 +105,9 @@ func (c *Client) FetchQueueStatus(a *auth.Auth, model string) (*QueueStatus, err
 	req.Header.Set("User-Agent", c.userAgent(a))
 	c.injectCodeBuddyRequest(req)
 
-	// 只读查询走独立短超时 client，避免和 chat 的长连接抢配额。
-	client := &http.Client{Timeout: queueStatusTimeout, Transport: c.HTTP.Transport}
+	// 只读查询走独立短超时 client，同时复用该账号隔离的 Transport，避免跨号串连接。
+	base := &http.Client{Timeout: queueStatusTimeout, Transport: c.HTTP.Transport}
+	client := c.httpClientFor(a, base)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
