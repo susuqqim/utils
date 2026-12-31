@@ -42,6 +42,36 @@ func (p *Pool) Restrict(uid string, ttl time.Duration, reason string) {
 func (p *Pool) Disable(uid, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.disableLocked(uid, reason)
+}
+
+// DisableCurrentSession ignores a late revocation if a re-login or refresh
+// replaced the credential while the request was in flight.
+func (p *Pool) DisableCurrentSession(a *auth.Auth, sentToken string) bool {
+	return p.DisableLoginIfCurrent(a, sentToken, "session revoked (re-login required)")
+}
+
+// DisableLoginIfCurrent never applies an old response to a newer login.
+func (p *Pool) DisableLoginIfCurrent(a *auth.Auth, sentToken, reason string) bool {
+	if a == nil || sentToken == "" {
+		return false
+	}
+	p.mu.Lock()
+	e, ok := p.byUID[a.UID]
+	if !ok || e.disabled || e.a.AccessTokenValue() != sentToken {
+		p.mu.Unlock()
+		return false
+	}
+	p.disableLocked(a.UID, reason)
+	cb := p.onSessionRevoked
+	p.mu.Unlock()
+	if cb != nil {
+		cb(a)
+	}
+	return true
+}
+
+func (p *Pool) disableLocked(uid, reason string) {
 	if e, ok := p.byUID[uid]; ok {
 		e.disabled = true
 		e.paused = false                // 禁用是更强终态：不叠加暂停选号
@@ -63,7 +93,49 @@ func (p *Pool) Disable(uid, reason string) {
 // disabled 号，实际只有「已 disabled 后复活且计数未清」这类场景才会走到这里。
 func (p *Pool) NoteSessionDead(uid string) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var revokedAuth *auth.Auth
+	var cb func(*auth.Auth)
+	wasDisabled := false
+	if e, ok := p.byUID[uid]; ok {
+		wasDisabled = e.disabled
+		revokedAuth = e.a
+	}
+	disabled := p.noteSessionDeadLocked(uid)
+	if disabled && !wasDisabled {
+		cb = p.onSessionRevoked
+	}
+	p.mu.Unlock()
+	if cb != nil && revokedAuth != nil {
+		cb(revokedAuth)
+	}
+	return disabled
+}
+
+// NoteSessionDeadIfCurrent checks the login and counts under the same lock.
+// A late response cannot count against a replacement login or a disabled one.
+func (p *Pool) NoteSessionDeadIfCurrent(a *auth.Auth, token string) bool {
+	if a == nil {
+		return false
+	}
+	p.mu.Lock()
+	e := p.byUID[a.UID]
+	if e == nil || e.disabled || e.a != a || e.a.AccessTokenValue() != token {
+		p.mu.Unlock()
+		return false
+	}
+	disabled := p.noteSessionDeadLocked(a.UID)
+	var cb func(*auth.Auth)
+	if disabled {
+		cb = p.onSessionRevoked
+	}
+	p.mu.Unlock()
+	if cb != nil {
+		cb(a)
+	}
+	return disabled
+}
+
+func (p *Pool) noteSessionDeadLocked(uid string) bool {
 	e, ok := p.byUID[uid]
 	if !ok {
 		return false
@@ -104,13 +176,14 @@ func (p *Pool) ClearSessionDead(uid string) {
 // 无论原本是否 disabled 都清——否则"只标不可续期、没禁用"的号点了复活也擦不掉标记。
 func (p *Pool) ReviveDisabled(uid string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
+		p.mu.Unlock()
 		return
 	}
 	e.renewDead = false
 	if !e.disabled {
+		p.mu.Unlock()
 		return
 	}
 	e.disabled = false
@@ -119,6 +192,12 @@ func (p *Pool) ReviveDisabled(uid string) {
 	e.reason = ""
 	e.sessionDeadFails = 0
 	p.dirty.Store(true)
+	a := e.a
+	cb := p.onSessionRevived
+	p.mu.Unlock()
+	if cb != nil && a != nil {
+		cb(a)
+	}
 }
 
 // Revive 运维口径的"无条件恢复"：清禁用、冷却（含软退避计数）与熔断运行态。
@@ -127,9 +206,9 @@ func (p *Pool) ReviveDisabled(uid string) {
 // uid 不存在返回 false（供调用方区分"账号不存在"与"已复活"）。
 func (p *Pool) Revive(uid string) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
+		p.mu.Unlock()
 		return false
 	}
 	e.disabled = false
@@ -147,6 +226,12 @@ func (p *Pool) Revive(uid string) bool {
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
 	p.dirty.Store(true)
+	a := e.a
+	cb := p.onSessionRevived
+	p.mu.Unlock()
+	if cb != nil && a != nil {
+		cb(a)
+	}
 	return true
 }
 
@@ -753,21 +838,28 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	a, _ := p.PickBound(uid, model, "")
+	return a
+}
+
+// PickBound distinguishes a temporary lack of slots from an ineligible
+// account. A binding never overrides a pause, realm, model or credit policy.
+func (p *Pool) PickBound(uid, model, realm string) (*auth.Auth, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
-		return nil
+	if !ok || (realm != "" && e.a.Realm() != realm) {
+		return nil, false
 	}
 	now := time.Now()
-	if !e.healthyForModel(now, model) {
-		return nil
+	if !e.healthyForModel(now, model) || p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
+		return nil, false
 	}
 	if p.inFlightFull(e) {
-		return nil
+		return nil, true
 	}
 	e.lastUsed = now
-	return e.a
+	return e.a, false
 }
 
 // PickByUID 若 uid 当前 healthy 且未占满在途名额，返回其凭证（记录 lastUsed 防撞号）；

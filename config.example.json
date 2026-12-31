@@ -50,7 +50,10 @@
     "keepalive_renew_before": "168h",
     "task_slot_jitter": "5m",
     "task_account_delay": "2s",
-    "task_account_jitter": "3s"
+    "task_account_jitter": "3s",
+    "session_heartbeat_enabled": false,
+    "session_heartbeat_min_seconds": 60,
+    "session_heartbeat_cn_only": true
   },
   "global": {
     "enabled": true,
@@ -67,6 +70,7 @@
     "cli_version": "",
     "device_token": "",
     "device_token_file": "",
+    "device_token_intl": false,
     "identity": "",
     "private_data": "auto",
     "client_name": "WorkBuddy",

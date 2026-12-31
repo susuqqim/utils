@@ -24,6 +24,7 @@ import (
 	"workbuddy2api/internal/cstime"
 	"workbuddy2api/internal/gosafe"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/monitor"
 	"workbuddy2api/internal/reqlog"
 
 	"workbuddy2api/internal/httpauth"
@@ -37,6 +38,7 @@ import (
 
 // Config 面板依赖（main 装配注入）。
 type Config struct {
+	Monitor   *monitor.Monitor
 	Pool      *pool.Pool
 	Upstream  *upstream.Client
 	Scheduler *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
@@ -274,6 +276,13 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
+	p.mux.HandleFunc("POST /panel/api/monitor/check", p.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if p.cfg.Monitor == nil {
+			writeErr(w, 503, "monitor_unavailable")
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"started": p.cfg.Monitor.Check()})
+	}))
 	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.logsHandler))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
 	// 排队/繁忙度（按模型查上游 /v2/chat/queue/status，独立 2 分钟缓存 + 并发 3）
@@ -292,6 +301,13 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/unpin_all", p.withAuth(p.accountUnpinAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/session_probe", p.withAuth(p.accountSessionProbe))
+	p.mux.HandleFunc("PUT /panel/api/accounts/{uid}/device_token", p.withAuth(p.accountDeviceTokenPut))
+	p.mux.HandleFunc("DELETE /panel/api/accounts/{uid}/device_token", p.withAuth(p.accountDeviceTokenDelete))
+	p.mux.HandleFunc("GET /panel/api/device_token", p.withAuth(p.deviceTokenGet))
+	p.mux.HandleFunc("PUT /panel/api/device_token", p.withAuth(p.deviceTokenPut))
+	p.mux.HandleFunc("DELETE /panel/api/device_token", p.withAuth(p.deviceTokenDelete))
+	p.mux.HandleFunc("POST /panel/api/device_token/refresh", p.withAuth(p.deviceTokenRefresh))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.withAuth(p.accountTasks))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept", p.withAuth(p.accountTaskAccept))
@@ -404,6 +420,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         p.cfg.Version,
 		"uptime_sec":      int(time.Since(p.started).Seconds()),
+		"monitor":         p.cfg.Monitor.View(),
+		"login_activity":  p.loginActivity(accounts),
 		"auth_required":   p.apiKey() != "",
 		"redis_mode":      p.cfg.RedisMode,
 		"sticky_sessions": sticky,
@@ -746,12 +764,14 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 			checkinMsg = "国际版每日活跃打卡完成（获取每日 30~50 积分奖励）"
 		}
 	} else {
+		sentToken := a.AccessTokenValue()
 		err := p.cfg.Upstream.DailyCheckin(a)
 		// 网关层 401（APISIX 拦截页）先刷新 token 再重试一次：这类拦截多为
 		// 令牌刚轮换/边缘抖动，刷新后即过；重试仍失败才记 fail。
-		if err != nil && upstream.IsAuthRetryable(err) {
-			if rerr := p.cfg.Upstream.RefreshToken(a); rerr == nil {
-				_ = a.SaveAtomic()
+		if upstream.RequiresLogin(err) {
+			p.cfg.Pool.DisableCurrentSession(a, sentToken)
+		} else if err != nil && upstream.IsAuthRetryable(err) && p.cfg.Pool.CurrentLogin(a) {
+			if rerr := p.cfg.Upstream.RefreshAfter401For(a, sentToken); rerr == nil && p.cfg.Pool.CurrentLogin(a) {
 				err = p.cfg.Upstream.DailyCheckin(a)
 			}
 		}
@@ -874,7 +894,7 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 
-// balanceAll 手动全量刷新余额：并发查上游、写回池内 credits（含解冻语义），
+// balanceAll 手动全量刷新余额，逐个查上游、写回池内 credits（含解冻语义），
 // 完成后返回——面板紧接着拉 overview 即是最新值。账号量小（个位数），
 // 同步等待（上限受短 RPC 超时约束）比"触发后盲刷"体验更确定。
 func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
@@ -882,7 +902,10 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	p.cfg.Scheduler.RunBalanceRefreshNow()
+	if !p.cfg.Scheduler.RunBalanceRefreshManual() {
+		writeErr(w, http.StatusServiceUnavailable, "批量余额同步正在执行中或本轮检测到会话撤销，请稍后再试。")
+		return
+	}
 	log.Printf("panel: 手动全量余额刷新完成")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})
 }

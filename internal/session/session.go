@@ -241,6 +241,45 @@ func (r *Router) touch(key, uid string, now time.Time) {
 	// handler 的 noteUpstreamSuccess→Bind 里回写绑定，下一轮自然收敛。
 }
 
+// Bound returns an existing binding without allocating a new account. The
+// caller checks model, realm, credit and capacity against the current pool.
+func (r *Router) Bound(key string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[key]
+	if !ok || expired(e, time.Now(), r.cfg.TTL) {
+		return "", false
+	}
+	return e.uid, true
+}
+
+// Claim prevents two concurrent first requests or a late completion from
+// overwriting a different live owner. The pool still owns capacity checks.
+func (r *Router) Claim(key, uid string) bool {
+	if key == "" || uid == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if old, ok := r.entries[key]; ok && old.uid != uid && !expired(old, now, r.cfg.TTL) {
+		return false
+	}
+	r.entries[key] = entry{uid: uid, lastActive: now}
+	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
+	return true
+}
+
+// UnbindIfOwner keeps a late failure from erasing a newer account binding.
+func (r *Router) UnbindIfOwner(key, uid string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[key]; ok && e.uid == uid {
+		delete(r.entries, key)
+		r.cfg.Store.DelBind(key)
+	}
+}
+
 // Bind 显式把会话 key 绑定到 uid（幂等覆盖旧值），并异步镜像到 redisstore。
 // 供"粘性跟随最终成功号"用：请求成功返回前，把会话重绑到实际成功的账号，让多轮对话下一跳稳定
 // 收敛到"对该会话持续成功的号"（对齐 antigravity 语义）。空 key 直接返回（无会话则不绑）。

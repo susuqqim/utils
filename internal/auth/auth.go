@@ -35,7 +35,9 @@ type Auth struct {
 	inputVals map[string]bool
 
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
-	mu sync.Mutex
+	mu       sync.Mutex
+	activity RefreshActivity // in memory only, scoped to this login
+	presence SessionPresence // in memory only, scoped to this login
 
 	AccessToken  string
 	RefreshToken string
@@ -57,6 +59,11 @@ type Auth struct {
 	// 手写扁平形 auth 文件可直接写 "device_token": "..."；插件 OAuth 嵌套形
 	// 顶层 device_token 也会被解析（与桌面端共用状态文件的部署方式）。
 	DeviceToken string
+	// DeviceID / DeviceName 记录该次登录在 OAuth 阶段向服务端声明的独立设备标识，
+	// 供官方桌面端 sessions/report 与 sessions/heartbeat 复用同一设备身份。
+	// 缺省为空（旧文件零改动）。
+	DeviceID   string
+	DeviceName string
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
@@ -105,6 +112,36 @@ func (a *Auth) ExpiresAtValue() int64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.ExpiresAt
+}
+
+// DeviceTokenValue 加锁读取账号级 DeviceToken。
+func (a *Auth) DeviceTokenValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.DeviceToken
+}
+
+// DeviceIDValue 加锁读取登录持久化的每号独立 DeviceID。
+func (a *Auth) DeviceIDValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.DeviceID
+}
+
+// DeviceNameValue 加锁读取登录持久化的 DeviceName。
+func (a *Auth) DeviceNameValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.DeviceName
 }
 
 // globalEnabled 全局开关：global realm 是否路由（D5 双保险）。
@@ -305,13 +342,21 @@ func Parse(raw []byte) (*Auth, error) {
 				EnterpriseID string `json:"enterpriseId"`
 				Nickname     string `json:"nickname"`
 			} `json:"account"`
-			// DeviceToken 顶层 device_token（嵌套形与扁平形共用）。
+			// DeviceToken / DeviceID / DeviceName 顶层可选设备字段（嵌套形与扁平形共用）。
 			// 放在 auth 段之外，手写时无需嵌进 auth 对象，降低配置门槛。
-			DeviceToken string `json:"device_token"`
+			DeviceToken    string `json:"device_token"`
+			DeviceTokenAlt string `json:"deviceToken"`
+			DeviceID       string `json:"device_id"`
+			DeviceIDAlt    string `json:"deviceId"`
+			DeviceName     string `json:"device_name"`
+			DeviceNameAlt  string `json:"deviceName"`
 		}
 		if err := json.Unmarshal(raw, &n); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
 		}
+		dt := firstNonEmpty(n.DeviceToken, n.DeviceTokenAlt)
+		devID := firstNonEmpty(n.DeviceID, n.DeviceIDAlt)
+		devName := firstNonEmpty(n.DeviceName, n.DeviceNameAlt)
 		a = Auth{
 			AccessToken:  n.Auth.AccessToken,
 			RefreshToken: n.Auth.RefreshToken,
@@ -321,19 +366,26 @@ func Parse(raw []byte) (*Auth, error) {
 			UID:          n.Account.UID,
 			EnterpriseID: n.Account.EnterpriseID,
 			Nickname:     n.Account.Nickname,
-			DeviceToken:  n.DeviceToken,
+			DeviceToken:  dt,
+			DeviceID:     devID,
+			DeviceName:   devName,
 		}
 	} else {
 		var f struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			ExpiresAt    int64  `json:"expiresAt"`
-			Domain       string `json:"domain"`
-			Realm        string `json:"realm"`
-			UID          string `json:"uid"`
-			EnterpriseID string `json:"enterpriseId"`
-			Nickname     string `json:"nickname"`
-			DeviceToken  string `json:"device_token"`
+			AccessToken    string `json:"accessToken"`
+			RefreshToken   string `json:"refreshToken"`
+			ExpiresAt      int64  `json:"expiresAt"`
+			Domain         string `json:"domain"`
+			Realm          string `json:"realm"`
+			UID            string `json:"uid"`
+			EnterpriseID   string `json:"enterpriseId"`
+			Nickname       string `json:"nickname"`
+			DeviceToken    string `json:"device_token"`
+			DeviceTokenAlt string `json:"deviceToken"`
+			DeviceID       string `json:"device_id"`
+			DeviceIDAlt    string `json:"deviceId"`
+			DeviceName     string `json:"device_name"`
+			DeviceNameAlt  string `json:"deviceName"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return nil, fmt.Errorf("storage_parse_error: %w", err)
@@ -347,7 +399,9 @@ func Parse(raw []byte) (*Auth, error) {
 			UID:          f.UID,
 			EnterpriseID: f.EnterpriseID,
 			Nickname:     f.Nickname,
-			DeviceToken:  f.DeviceToken,
+			DeviceToken:  firstNonEmpty(f.DeviceToken, f.DeviceTokenAlt),
+			DeviceID:     firstNonEmpty(f.DeviceID, f.DeviceIDAlt),
+			DeviceName:   firstNonEmpty(f.DeviceName, f.DeviceNameAlt),
 		}
 	}
 	if strings.TrimSpace(a.AccessToken) == "" {
@@ -417,10 +471,16 @@ func (a *Auth) SaveAtomic() error {
 	setKeyCI(acct, "enterpriseId", wbRestoreJSONType(acct["enterpriseId"], a.EnterpriseID))
 	setKeyCI(acct, "nickname", wbRestoreJSONType(acct["nickname"], a.Nickname))
 	doc["account"] = acct
-	// DeviceToken 非空才写回顶层 device_token：避免在无该字段的旧文件里引入空键
+	// DeviceToken / DeviceID / DeviceName 非空才写回顶层：避免在无该字段的旧文件里引入空键
 	// （保持与插件 OAuth 输出形状一致，插件读取忽略未知键）。
 	if a.DeviceToken != "" {
 		doc["device_token"] = a.DeviceToken
+	}
+	if a.DeviceID != "" {
+		doc["device_id"] = a.DeviceID
+	}
+	if a.DeviceName != "" {
+		doc["device_name"] = a.DeviceName
 	}
 	// 解不开的非凭据信封：原样放回（否则会被空值覆盖，原密文永久丢失）。
 	for path, env := range a.keepRaw {
@@ -563,6 +623,16 @@ func wbRestoreJSONType(orig any, value string) any {
 		}
 	}
 	return value
+}
+
+// firstNonEmpty 返回首个非空白字符串（TrimSpace）。
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // setKeyCI 大小写不敏感地写入：桌面端可能写成 AccessToken / ACCESSTOKEN，

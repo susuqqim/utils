@@ -100,6 +100,16 @@ type Error struct {
 	// 上游 APISIX 拒掉凭证时只把死因写在这里（error="invalid_token"），
 	// 正文是一页 openresty HTML —— 与"中间代理页"共用同一形态，必须靠它区分。
 	Challenge string
+
+	// A single refresh can be observed by several callers and reused by the
+	// 401 failure cache. Only the original failure is evidence for the counter.
+	sessionFailureCounted atomic.Bool
+}
+
+// ClaimSessionFailure allows one observer of a shared refresh result to
+// increment the consecutive failure counter. Explicit revocations bypass it.
+func (e *Error) ClaimSessionFailure() bool {
+	return e != nil && e.sessionFailureCounted.CompareAndSwap(false, true)
 }
 
 func (e *Error) Error() string {
@@ -122,6 +132,23 @@ func IsSessionRevoked(err error) bool {
 	msg := strings.ToLower(ue.Msg)
 	for _, m := range []string{"session has been revoked", "refresh token revoked", "token has been revoked"} {
 		if strings.Contains(ch, m) || strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// RequiresLogin distinguishes an explicit re-login instruction from a generic
+// invalid access token, which may still be recoverable by a single refresh.
+func RequiresLogin(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) || (ue.Status != http.StatusUnauthorized && ue.Kind != ErrSessionDead && ue.Kind != ErrAuthInvalid) {
+		return false
+	}
+	for _, raw := range []string{ue.Challenge, ue.Msg} {
+		s := strings.ToLower(raw)
+		if strings.Contains(s, "refresh token revoked") ||
+			(strings.Contains(s, "session has been revoked") && strings.Contains(s, "please login again")) {
 			return true
 		}
 	}
@@ -768,7 +795,19 @@ type apiEnvelope struct {
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
+	// Wired by the gateway. Standalone CLI clients retain their original file handling.
+	SaveRefresh  func(*auth.Auth) error
+	CurrentLogin func(*auth.Auth) bool
+	OnAuthEvent  func(uid, kind, ref string)
+	// Shared between the periodic balance check and hourly asset scan.
+	ResourceScanPause time.Duration
+	scanRunning       atomic.Bool
+	scanUntil         atomic.Int64
+
 	HTTP *http.Client
+
+	// acctTransports 按账号 UID 隔离的上游 TCP/TLS 连接池（LRU 上限 256）。
+	acctTransports accountTransportPool
 
 	// DialTimeout 出站 TCP 建连上限（0 = defaultDialTimeout）。main.go 按
 	// config upstream.dial_timeout_seconds 注入；只作用于**新建连接**，
@@ -827,14 +866,9 @@ type Client struct {
 	refreshMu       sync.Mutex
 	refreshInFlight map[string]*refreshFlight
 
-	// refresh401Mu/refresh401Fail/refresh401Saved 是 401 按需刷新（RefreshAfter401）的
-	// 运行态：refresh401Fail 是短负缓存（同一 RT 连续失败在冷却窗口内直接复用错误，
-	// 避免多路并发请求在同一账号上反复撞 /token/refresh）；refresh401Saved 只做落盘去重
-	// （同一代 access token 只写一次文件）。键同 refreshKey。
-	// 注意：它们**不**限制 RefreshToken 本身（定时保活/临期预刷新仍每次都真刷）。
-	refresh401Mu    sync.Mutex
-	refresh401Fail  map[string]refresh401Failure
-	refresh401Saved map[string]string
+	// Guard both maps with refreshMu. A 401 caller must either join a flight
+	// or observe its published failure, even when the response is immediate.
+	refresh401Fail map[string]refresh401Failure
 
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	SanitizeFingerprints atomic.Bool
@@ -862,10 +896,19 @@ type Client struct {
 	// 另见 DeviceTokenFile 缓存读取：宿主可把 token 落 /app/data/device_token 共用。
 	DeviceToken string
 
-	// DeviceTokenFile 宿主落盘的 device token 文件路径（可选，空 = 不读文件）。
-	// 读取频率限 5 分钟一次缓存（见 device_token.go），>1KB 或读失败则忽略。
-	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
+	// DeviceTokenFile 宿主落盘的 device token 文件或按号目录路径（可选，空 = 不读文件）。
+	// 目录模式优先查找 <dir>/<uid>.txt 或 <dir>/<uid>（短缓存 30s），回退 <dir>/default.txt；
+	// 单文件模式读取单文件（5 分钟缓存）。超过 128 KiB 或读失败则忽略。
 	DeviceTokenFile string
+
+	// DeviceTokenIntl 国际版账号是否允许使用全局共享设备令牌（默认 false，防多号关联）。
+	// 按号独立配置的凭据（账号内/按号推送/按号目录文件）不受此开关限制。
+	DeviceTokenIntl atomic.Bool
+
+	// dtMu 保护进程内内存推送的 X-Device-Token（不落盘，支持全局槽与按号独立槽）。
+	dtMu     sync.RWMutex
+	dtGlobal *pushedDeviceToken
+	dtByUID  map[string]*pushedDeviceToken
 
 	// Identity 出站身份预设：""（默认，历史行为）/ "wb" / "vscode" / "cli"（见 identity.go）。
 	// 上游 2026-10-21 收紧渠道校验（11128）后，身份头组不一致会被拦；
@@ -1082,6 +1125,7 @@ func (c *Client) SetProxyURL(raw string) error {
 		tr.Proxy = http.ProxyURL(&proxyU)
 	}
 	tr.CloseIdleConnections()
+	c.ResetAccountTransports()
 	return nil
 }
 
@@ -1371,7 +1415,7 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 
 // doJSONOnce 单次执行 doJSON 的"发送 + 读取 + 解析"，并报告该错误是否值得重试。
 func (c *Client) doJSONOnce(req *http.Request) (json.RawMessage, bool, error) {
-	resp, err := c.doRetryTLS(c.HTTP, req)
+	resp, err := c.doRetryTLS(c.httpClientForUID(req.Header.Get("X-User-Id"), c.HTTP), req)
 	if err != nil {
 		// TLS 握手超时已在 doRetryTLS 内重试过一次仍失败 ⇒ 交给外层再试一次
 		return nil, isTLSHandshakeErr(err), err
@@ -1383,7 +1427,7 @@ func (c *Client) doJSONOnce(req *http.Request) (json.RawMessage, bool, error) {
 // 绝不重放（上游对 refreshToken 做一次性轮换与重放吊销，旧 RT 再提交会导致整条令牌链作废）。
 // 仅当第 1 次尝试失败且 httptrace 确认请求**尚未写出**（建连/TLS 握手失败等连接级错误）时重试 1 次；
 // 一旦 wroteRequest 为真，任何超时、响应截断（isTruncatedJSONErr）、408/502/503 都绝不重放。
-func (c *Client) doJSONNoReplayAfterWrite(req *http.Request) (json.RawMessage, error) {
+func (c *Client) doJSONNoReplayAfterWrite(uid string, req *http.Request) (json.RawMessage, error) {
 	const attempts = 2
 	var lastErr error
 	for i := 0; i < attempts; i++ {
@@ -1401,7 +1445,7 @@ func (c *Client) doJSONNoReplayAfterWrite(req *http.Request) (json.RawMessage, e
 			WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
 		}
 		r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
-		client := c.HTTP
+		client := c.httpClientForUID(uid, c.HTTP)
 		if client == nil {
 			client = http.DefaultClient
 		}
@@ -1542,8 +1586,11 @@ func extractEnvelopeMessage(raw []byte) string {
 
 // refreshFlight 一次在途 refresh 的共享结果：done 关闭后 err 可读（close 建立 happens-before）。
 type refreshFlight struct {
-	done chan struct{}
-	err  error
+	owner    *auth.Auth
+	done     chan struct{}
+	err      error
+	cache401 bool   // guarded by refreshMu
+	rt401    string // credential associated with the rejected request
 }
 
 // refresh401Failure 一次失败的 401 按需刷新（短负缓存条目）。
@@ -1605,12 +1652,29 @@ func IsRefreshable401(err error) bool {
 	return ue.Status == http.StatusUnauthorized && ue.Kind != ErrSessionDead
 }
 
+func (c *Client) saveRotated(a *auth.Auth) error {
+	if c.SaveRefresh != nil {
+		return c.SaveRefresh(a)
+	}
+	return a.SaveAtomic()
+}
+
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
 // 并在单飞广播完成前自动 BackfillRealm + SaveAtomic（FilePath 非空时）落盘新 token。
 //
 // 同一账号的并发刷新在这里**单飞**：只有第一个调用者真的打 /token/refresh，
 // 同键的其余调用者阻塞等待并共享同一次结果（防 RT 轮换竞态，见 Client.refreshInFlight）。
-func (c *Client) RefreshToken(a *auth.Auth) (err error) {
+func (c *Client) RefreshToken(a *auth.Auth) error {
+	return c.refreshShared(a, false, "")
+}
+
+// RefreshAfter401For handles a 401 for a particular access token. A delayed
+// response must not rotate newer credentials that are already in use.
+func (c *Client) RefreshAfter401For(a *auth.Auth, rejectedToken string) error {
+	return c.refreshShared(a, true, rejectedToken)
+}
+
+func (c *Client) refreshShared(a *auth.Auth, after401 bool, rejectedToken string) (err error) {
 	if a == nil {
 		return fmt.Errorf("nil auth")
 	}
@@ -1619,12 +1683,40 @@ func (c *Client) RefreshToken(a *auth.Auth) (err error) {
 	if c.refreshInFlight == nil {
 		c.refreshInFlight = make(map[string]*refreshFlight)
 	}
-	if fl, ok := c.refreshInFlight[key]; ok {
+	fl := c.refreshInFlight[key]
+	var rt string
+	if after401 {
+		a.Lock()
+		rt = a.RefreshToken
+		at := a.AccessToken
+		a.Unlock()
+		if at != rejectedToken {
+			c.refreshMu.Unlock()
+			a.TrackRefresh("stale")
+			return nil
+		}
+		if fl == nil {
+			if f, ok := c.refresh401Fail[key]; ok && f.rt == rt && time.Since(f.at) < refreshAfter401Cooldown {
+				c.refreshMu.Unlock()
+				a.TrackRefresh("cached")
+				return f.err
+			}
+		} else if fl.owner == a {
+			fl.cache401, fl.rt401 = true, rt
+		}
+	}
+	if fl != nil {
 		c.refreshMu.Unlock()
-		<-fl.done // 等首个调用者完成：结果由它写入 fl.err
+		<-fl.done
+		if fl.owner != a && c.CurrentLogin != nil {
+			return fmt.Errorf("login changed while waiting for refresh")
+		}
+		if fl.owner == a {
+			a.TrackRefresh("joined")
+		}
 		return fl.err
 	}
-	fl := &refreshFlight{done: make(chan struct{})}
+	fl = &refreshFlight{done: make(chan struct{}), owner: a, cache401: after401, rt401: rt}
 	c.refreshInFlight[key] = fl
 	c.refreshMu.Unlock()
 
@@ -1647,33 +1739,26 @@ func (c *Client) finalizeRefreshFlight(a *auth.Auth, key string, fl *refreshFlig
 	if err == nil && a != nil {
 		// 老 auth 空 realm → 落盘前补标识（幂等：已有不动）。
 		a.BackfillRealm()
-		at := a.AccessTokenValue()
 		if a.FilePath != "" {
-			if serr := a.SaveAtomic(); serr != nil {
-				// 落盘失败不得覆盖"刷新成功"这一事实：内存中已轮换的新 token 仍可用。
+			if serr := c.saveRotated(a); serr != nil {
 				log.Printf("WARN: upstream refresh uid=%s: save auth failed: %v",
 					logfmt.UID8(refreshUID(a)), serr)
 			}
 		}
-		// 记录当前代 AT：RefreshAfter401 不再对同一代重复写盘。
-		c.refresh401Mu.Lock()
-		if c.refresh401Saved == nil {
-			c.refresh401Saved = make(map[string]string)
-		}
-		c.refresh401Saved[key] = at
-		c.refresh401Mu.Unlock()
 	}
 	fl.err = err
 	c.refreshMu.Lock()
+	if err == nil {
+		delete(c.refresh401Fail, key)
+	} else if fl.cache401 {
+		if c.refresh401Fail == nil {
+			c.refresh401Fail = make(map[string]refresh401Failure)
+		}
+		c.refresh401Fail[key] = refresh401Failure{at: time.Now(), rt: fl.rt401, err: err}
+	}
 	delete(c.refreshInFlight, key)
 	c.refreshMu.Unlock()
 	close(fl.done)
-	// 刷新成功 = RT 已被换新（或至少确认可续期）→ 401 负缓存必须撤销。
-	if err == nil {
-		c.refresh401Mu.Lock()
-		delete(c.refresh401Fail, key)
-		c.refresh401Mu.Unlock()
-	}
 }
 
 // RefreshTokenIfNeeded 仅在 token 将在 skew 内过期（或已过期/无过期时间）时才刷新。
@@ -1693,9 +1778,15 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, skew time.Duration) (err err
 	if fl, ok := c.refreshInFlight[key]; ok {
 		c.refreshMu.Unlock()
 		<-fl.done
+		if fl.owner != a && c.CurrentLogin != nil {
+			return fmt.Errorf("login changed while waiting for refresh")
+		}
+		if fl.owner == a {
+			a.TrackRefresh("joined")
+		}
 		return fl.err
 	}
-	fl := &refreshFlight{done: make(chan struct{})}
+	fl := &refreshFlight{done: make(chan struct{}), owner: a}
 	c.refreshInFlight[key] = fl
 	c.refreshMu.Unlock()
 
@@ -1718,73 +1809,35 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, skew time.Duration) (err err
 	return c.refreshTokenOnce(a)
 }
 
-// RefreshAfter401 在**上游明确回 401** 后按需刷新一次，具备两处防抖：
-//   - 短负缓存：同一账号同一 RT 在 refreshAfter401Cooldown 内已失败过，直接复用错误
-//     （多路并发请求同时收到 401 时只撞一次 /token/refresh）；
-//   - 落盘去重：成功后 BackfillRealm + SaveAtomic（仅 FilePath 非空），同一代 AT 只写一次。
-//
-// 与 RefreshToken 的区别：后者是无负缓存的「真刷」，供定时保活/临期预刷新使用。
-// 成功刷新会清掉负缓存（并在 RefreshToken 内一并清）。
+// RefreshAfter401 is the compatibility entry point for callers that do
+// not retain the rejected token. Only the flight owner persists a rotation.
 func (c *Client) RefreshAfter401(a *auth.Auth) error {
 	if a == nil {
 		return fmt.Errorf("nil auth")
 	}
-	key := refreshKey(a)
-	rt := a.RefreshTokenValue()
-
-	c.refresh401Mu.Lock()
-	if f, ok := c.refresh401Fail[key]; ok && f.rt == rt && time.Since(f.at) < refreshAfter401Cooldown {
-		cached := f.err
-		c.refresh401Mu.Unlock()
-		return cached
-	}
-	c.refresh401Mu.Unlock()
-
-	err := c.RefreshToken(a)
-	if err != nil {
-		c.refresh401Mu.Lock()
-		if c.refresh401Fail == nil {
-			c.refresh401Fail = make(map[string]refresh401Failure)
-		}
-		c.refresh401Fail[key] = refresh401Failure{at: time.Now(), rt: rt, err: err}
-		c.refresh401Mu.Unlock()
-		return err
-	}
-
-	// 成功：清负缓存（RefreshToken 内已清一次，这里防御性再清一遍——直接调用
-	// refreshTokenOnce 的测试路径不会经过上面那段）。
-	c.refresh401Mu.Lock()
-	delete(c.refresh401Fail, key)
-	c.refresh401Mu.Unlock()
-
-	a.BackfillRealm() // 老 auth 空 realm → 落盘前补标识（幂等：已有不动）
-	if a.FilePath != "" {
-		at := a.AccessTokenValue()
-		c.refresh401Mu.Lock()
-		dup := at != "" && c.refresh401Saved[key] == at
-		c.refresh401Mu.Unlock()
-		if !dup {
-			if serr := a.SaveAtomic(); serr != nil {
-				// 落盘失败不得覆盖"刷新成功"这一事实：内存里的新 AT 仍可用，
-				// 下次启动回落到旧 token 时才需要人工介入，因此只记 WARN。
-				log.Printf("WARN: upstream refresh401 uid=%s: save auth failed: %v",
-					logfmt.UID8(refreshUID(a)), serr)
-			} else {
-				c.refresh401Mu.Lock()
-				if c.refresh401Saved == nil {
-					c.refresh401Saved = make(map[string]string)
-				}
-				c.refresh401Saved[key] = at
-				c.refresh401Mu.Unlock()
-			}
-		}
-	}
-	return nil
+	return c.RefreshAfter401For(a, a.AccessTokenValue())
 }
 
 // refreshTokenOnce RefreshToken 的实际刷新实现（两段式锁，网络 I/O 在锁外）。
 // 调用方负责单飞去重与 SaveAtomic。
-func (c *Client) refreshTokenOnce(a *auth.Auth) error {
+func (c *Client) refreshTokenOnce(a *auth.Auth) (result error) {
+	if c.CurrentLogin != nil && !c.CurrentLogin(a) {
+		return fmt.Errorf("session no longer active")
+	}
+	if c.OnAuthEvent != nil {
+		c.OnAuthEvent(a.UID, "开始刷新", "")
+		defer func() {
+			kind := "刷新完成"
+			if result != nil {
+				kind = "刷新失败"
+				if IsSessionRevoked(result) {
+					kind = "刷新时确认撤销"
+				}
+			}
+			c.OnAuthEvent(a.UID, kind, "")
+		}()
+	}
+
 	// 第 1 段（锁内）：读快照
 	a.Lock()
 	rtSnapshot := a.RefreshToken
@@ -1815,9 +1868,20 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	}
 	a.Unlock()
 	c.RefreshHeaders(req, &hdrSnapshot)
+	a.TrackRefresh("attempt")
+	defer func() {
+		switch {
+		case result == nil:
+			a.TrackRefresh("success")
+		case IsSessionRevoked(result):
+			a.TrackRefresh("revoked")
+		default:
+			a.TrackRefresh("failed")
+		}
+	}()
 
 	// 网络 I/O（锁外）：refreshToken 是一次性轮换令牌，必须走无重放路径（写出一律不重试）。
-	data, err := c.doJSONNoReplayAfterWrite(req)
+	data, err := c.doJSONNoReplayAfterWrite(a.UID, req)
 	if err != nil {
 		return err
 	}
@@ -2050,7 +2114,7 @@ func (c *Client) ChatStreamContextEx(ctx context.Context, a *auth.Auth, body []b
 		reqCtx, cancel = context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
 		// 仅 TLS 握手超时重试一次：握手未完成 ⇒ 请求字节未发出，不会重复生成。
-		resp, err := c.doRetryTLS(c.chatHTTP(), req)
+		resp, err := c.doRetryTLS(c.httpClientFor(a, c.chatHTTP()), req)
 		if err != nil {
 			cancel()
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -2064,6 +2128,17 @@ func (c *Client) ChatStreamContextEx(ctx context.Context, a *auth.Auth, body []b
 			resp.Body.Close()
 			cancel()
 			chHdr := truncate(strings.TrimSpace(resp.Header.Get("Www-Authenticate")), 160)
+			if c.OnAuthEvent != nil && resp.StatusCode == 401 {
+				kind := "聊天收到 401"
+				if RequiresLogin(&Error{Status: 401, Challenge: chHdr, Msg: string(raw)}) {
+					kind = "聊天收到 401，要求重新登录"
+				}
+				ref := resp.Header.Get("X-Request-Id")
+				if ref == "" {
+					ref = resp.Header.Get("X-TC-RequestId")
+				}
+				c.OnAuthEvent(a.UID, kind, ref)
+			}
 			kind := ClassifyResp(resp.StatusCode, string(raw), chHdr)
 			// 取证按**业务码**触发，而不是按分类结果：2026-10-28 起的
 			// {"code":11128,"msg":"first message is not system prompt"} 不含渠道校验文案，
@@ -2450,7 +2525,7 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClientFor(a, c.HTTP).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -2866,7 +2941,7 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	}
 	req.Header.Set("User-Agent", ua)
 	c.injectCodeBuddyRequest(req)
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClientFor(a, c.HTTP).Do(req)
 	if err != nil {
 		return nil, err
 	}
